@@ -40,7 +40,7 @@ jobs:
           - os: windows-latest
             name: windows-exe
             path: src-tauri/target/release/bundle/nsis/*-setup.exe
-          # The oldest supported Ubuntu, so the AppImage runs on systems with an older glibc too.
+          # Builds against an older glibc. The agent still needs the system python3 to be 3.12 (see build-linux.sh).
           - os: ubuntu-22.04
             name: linux-deb-appimage
             path: |

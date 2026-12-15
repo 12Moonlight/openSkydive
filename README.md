@@ -307,7 +307,7 @@ with its token can use. The command depends on how you installed openSkydive:
 | macOS disk image | `/Applications/openSkydive.app/Contents/MacOS/openskydive --mcp` |
 | Windows setup `.exe` | `%LOCALAPPDATA%\openSkydive\openskydive.exe --mcp` |
 | Linux `.deb` | `/usr/bin/openskydive --mcp` |
-| Linux AppImage | `/path/to/openSkydive.AppImage --mcp` |
+| Linux AppImage | `/path/to/openSkydive-Linux.AppImage --mcp` |
 | A checkout (`scripts/start.sh`) | `bridge/.venv/bin/openskydive-mcp`, on Windows `bridge\.venv\Scripts\openskydive-mcp.exe` |
 
 For Claude Code on macOS:
