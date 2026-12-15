@@ -1,0 +1,68 @@
+"""Asking the user before a risky step, and matching answers to questions."""
+
+import asyncio
+from itertools import count
+
+PLAIN_QUESTION = "Continue?"
+PLAIN_ALLOW = "Allow"
+
+# Risky verbs as step titles often carry them, and as a question should.
+_INSTRUCTIONS = {
+    "sending": "Send",
+    "deleting": "Delete",
+    "paying": "Pay",
+    "submitting": "Submit",
+    "purchasing": "Purchase",
+    "buying": "Buy",
+    "entering": "Enter",
+    "typing": "Type",
+    "emptying": "Empty",
+    "removing": "Remove",
+    "posting": "Post",
+    "publishing": "Publish",
+    "transferring": "Transfer",
+    "confirming": "Confirm",
+}
+
+
+def _verb_and_rest(title: str) -> tuple[str, str]:
+    """The title's first word, reworded as an instruction if it is a known -ing form, and what follows it."""
+    first, _, rest = title.strip().partition(" ")
+    return _INSTRUCTIONS.get(first.lower(), first), rest.strip()
+
+
+def question_for(title: str) -> str:
+    """The step title turned into a question, such as "Send the reply?"."""
+    text = " ".join(_verb_and_rest(title)).rstrip(".!?… ").strip()
+    return f"{text}?" if text else PLAIN_QUESTION
+
+
+def allow_label(title: str) -> str:
+    """The word on the button that lets the step run: its verb."""
+    verb, _ = _verb_and_rest(title)
+    return verb.capitalize() if verb else PLAIN_ALLOW
+
+
+class Confirmations:
+    """Open questions, each waiting for the answer that carries its id."""
+
+    def __init__(self):
+        self._ids = count(1)
+        self._open: dict[str, asyncio.Future[bool]] = {}
+
+    def open(self) -> tuple[str, "asyncio.Future[bool]"]:
+        request_id = f"c{next(self._ids)}"
+        answer = asyncio.get_running_loop().create_future()
+        self._open[request_id] = answer
+        answer.add_done_callback(lambda _: self._open.pop(request_id, None))
+        return request_id, answer
+
+    @property
+    def waiting(self) -> bool:
+        """Whether a question is on screen now."""
+        return bool(self._open)
+
+    def answer(self, request_id: str, allow: bool) -> None:
+        pending = self._open.get(request_id)
+        if pending is not None and not pending.done():
+            pending.set_result(allow)

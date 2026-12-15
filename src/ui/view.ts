@@ -1,0 +1,473 @@
+import { el } from "./dom";
+import { elapsed, stepMeta } from "../core/format";
+import { guideComplete, isRunning, type OverlayState, type Phase } from "../core/overlayState";
+import type { Intent } from "../core/intent";
+import type { Mode } from "../core/protocol";
+import { NO_KEY_LABELS, type KeyLabels } from "../core/shortcuts";
+
+export type { Intent };
+
+export type Emit = (intent: Intent) => void;
+export type Show = (state: OverlayState) => void;
+
+type Tone = "blue" | "amber" | "green" | "red";
+
+interface ButtonSpec {
+  label: string;
+  intent: Intent;
+  primary?: boolean;
+  /** Drawn as a small round button with this glyph; the label becomes its accessible name. */
+  glyph?: string;
+  /** The shortcut drawn on the button as a key cap. */
+  key?: keyof KeyLabels;
+}
+
+const MODES: { mode: Mode; label: string; hint: string; key: keyof KeyLabels }[] = [
+  { mode: "act", label: "Act", hint: "It clicks and types for you.", key: "modeAct" },
+  { mode: "dry", label: "Dry run", hint: "It plans every step and shows them, but touches nothing.", key: "modeDry" },
+  { mode: "guide", label: "Guide", hint: "It points at where to click, and you do the clicking.", key: "modeGuide" },
+];
+
+const EXPAND: ButtonSpec = { label: "Expand", intent: { type: "open" }, glyph: "⌄", key: "toggle" };
+const PAUSE: ButtonSpec = { label: "Pause", intent: { type: "pause" }, key: "pause" };
+const STOP: ButtonSpec = { label: "Stop", intent: { type: "stop" }, key: "stop" };
+const RESUME: ButtonSpec = { label: "Resume", intent: { type: "resume" }, primary: true, key: "pause" };
+const DISMISS: ButtonSpec = { label: "Dismiss", intent: { type: "dismiss" }, glyph: "×" };
+const RETRY: ButtonSpec = { label: "Retry", intent: { type: "retry" }, key: "rerun" };
+const FOLLOW_UP: ButtonSpec = { label: "Follow up", intent: { type: "open" }, key: "toggle" };
+
+const TONES: Record<Phase, Tone> = {
+  idle: "blue",
+  prompt: "blue",
+  thinking: "blue",
+  working: "blue",
+  guiding: "amber",
+  paused: "amber",
+  confirm: "amber",
+  undone: "amber",
+  done: "green",
+  failed: "red",
+};
+
+const STATUS: Record<Phase, string> = {
+  idle: "",
+  prompt: "Ready",
+  thinking: "Thinking",
+  working: "Working",
+  guiding: "Guide",
+  paused: "Paused",
+  confirm: "Waiting for you",
+  undone: "Undone",
+  done: "Done",
+  failed: "Stopped",
+};
+
+// ---- small helpers that touch the page only when something really changed ----------------
+// Each write to the page, even of the same value, is work for the browser and a chance to
+// flicker, so every update below compares first.
+
+function setText(node: Element, text: string): void {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function setAttr(node: Element, name: string, value: string | null): void {
+  if (node.getAttribute(name) === value) return;
+  if (value === null) node.removeAttribute(name);
+  else node.setAttribute(name, value);
+}
+
+function setShown(node: HTMLElement, shown: boolean): void {
+  if (node.hidden === !shown) return;
+  node.hidden = !shown;
+}
+
+/** Puts a key cap on a button, changes it, or takes it off; hidden from screen readers, which read the label. */
+function setHint(button: HTMLElement, hint: string): void {
+  let cap = button.querySelector("kbd");
+  if (hint === "") return void cap?.remove();
+  if (cap === null) {
+    cap = el("kbd", { class: "key-hint", "aria-hidden": "true" });
+    button.append(cap);
+  }
+  setText(cap, hint);
+}
+
+const hintOf = (spec: ButtonSpec, labels: KeyLabels): string => (spec.key === undefined ? "" : labels[spec.key]);
+
+function buttonFor(spec: ButtonSpec, emit: Emit, hint: string): HTMLButtonElement {
+  const attrs: Record<string, string> = { type: "button", class: spec.primary === true ? "btn primary" : "btn" };
+  if (spec.glyph !== undefined) attrs["aria-label"] = spec.label;
+  const button = el("button", attrs, [spec.glyph ?? spec.label]);
+  if (spec.glyph !== undefined) button.classList.add("icon");
+  setHint(button, hint);
+  button.addEventListener("click", () => emit(spec.intent));
+  return button;
+}
+
+/** A row of buttons that is redrawn only when the buttons or their keys change, never on a tick. */
+class ButtonRow {
+  readonly node: HTMLElement;
+  private shown = "";
+
+  constructor(
+    private readonly emit: Emit,
+    className: string,
+  ) {
+    this.node = el("span", { class: className });
+  }
+
+  update(specs: ButtonSpec[], labels: KeyLabels): void {
+    const key = JSON.stringify(specs.map((spec) => [spec, hintOf(spec, labels)]));
+    if (key === this.shown) return;
+    this.shown = key;
+    this.node.replaceChildren(...specs.map((spec) => buttonFor(spec, this.emit, hintOf(spec, labels))));
+  }
+}
+
+/** A child that is in the page only while it has something to say, so tests and screen readers see none. */
+class Optional {
+  constructor(
+    private readonly parent: HTMLElement,
+    readonly node: HTMLElement,
+    private readonly before: () => Node | null,
+  ) {}
+
+  update(text: string): void {
+    if (text === "") {
+      if (this.node.isConnected || this.node.parentNode !== null) this.node.remove();
+      return;
+    }
+    setText(this.node, text);
+    if (this.node.parentNode !== this.parent) this.parent.insertBefore(this.node, this.before());
+  }
+}
+
+const firstLine = (text: string): string => text.split("\n")[0] ?? "";
+
+function guideMeta(state: OverlayState): string {
+  const guide = state.guide;
+  if (guide === null) return "";
+  return guide.total > 0 ? `Guide · ${guide.n} of ${guide.total}` : `Guide · step ${guide.n}`;
+}
+
+function isLastGuide(state: OverlayState): boolean {
+  if (state.guide === null) return true;
+  return guideComplete(state) && state.guideIndex >= state.guides.length - 1;
+}
+
+const guideButton = (state: OverlayState): ButtonSpec => ({
+  label: isLastGuide(state) ? "Done" : "Next",
+  intent: { type: "guideNext" },
+  primary: true,
+});
+
+const answerButtons = (state: OverlayState): ButtonSpec[] => [
+  { label: state.confirm?.allow ?? "Allow", intent: { type: "answer", allow: true }, primary: true, key: "allow" },
+  { label: "Skip", intent: { type: "answer", allow: false }, key: "skip" },
+];
+
+// ---- the pill ---------------------------------------------------------------------------------
+
+interface PillLine {
+  title: string;
+  meta: string;
+  tag: string;
+  buttons: ButtonSpec[];
+}
+
+function pillLine(state: OverlayState): PillLine {
+  const meta = state.step === null ? "" : stepMeta(state.step.n, state.elapsedMs);
+  switch (state.phase) {
+    case "idle":
+    case "prompt":
+    case "thinking":
+      return { title: "Thinking", meta: "", tag: "", buttons: [EXPAND, STOP] };
+    case "working":
+      return {
+        title: state.step?.title ?? "Working",
+        meta,
+        tag: state.step?.dry === true ? "Dry run" : "",
+        buttons: [EXPAND, PAUSE, STOP],
+      };
+    case "guiding":
+      return { title: state.guide?.title ?? "", meta: guideMeta(state), tag: "", buttons: [guideButton(state), STOP] };
+    case "paused":
+      return { title: state.message, meta: "", tag: "", buttons: state.resumable ? [RESUME, STOP] : [EXPAND, STOP] };
+    case "confirm":
+      return { title: state.confirm?.question ?? "", meta: "", tag: "", buttons: answerButtons(state) };
+    case "undone":
+      return { title: state.message, meta: "Undone", tag: "", buttons: [EXPAND, STOP] };
+    case "done":
+      return { title: firstLine(state.message), meta: "", tag: "", buttons: [FOLLOW_UP, DISMISS] };
+    case "failed":
+      return { title: firstLine(state.message), meta: state.detail, tag: "", buttons: [RETRY, EXPAND, DISMISS] };
+  }
+}
+
+/** One steady line at a fixed width: it is built once and only its words change. */
+class Pill {
+  readonly node: HTMLElement;
+  private readonly row: HTMLElement;
+  private readonly dot: HTMLElement;
+  private readonly title: HTMLElement;
+  private readonly tag: Optional;
+  private readonly meta: Optional;
+  private readonly buttons: ButtonRow;
+
+  constructor(emit: Emit) {
+    this.dot = el("span", { class: "dot" });
+    this.title = el("span", { class: "title", "data-part": "title" });
+    this.buttons = new ButtonRow(emit, "actions");
+    this.row = el("div", { class: "pill-row" }, [this.dot, this.title, this.buttons.node]);
+    this.tag = new Optional(this.row, el("span", { class: "tag", "data-part": "tag" }), () => this.title);
+    this.meta = new Optional(this.row, el("span", { class: "meta", "data-part": "meta" }), () => this.buttons.node);
+    this.node = el("div", { class: "glass pill", "data-part": "pill", role: "status" }, [this.row]);
+  }
+
+  /** The pill never has the keyboard, so it shows only the keys that work from any app. */
+  update(state: OverlayState, labels: KeyLabels): void {
+    const line = pillLine(state);
+    setAttr(this.dot, "data-tone", TONES[state.phase]);
+    setText(this.title, line.title);
+    setAttr(this.title, "title", line.title);
+    this.tag.update(line.tag);
+    this.meta.update(line.meta);
+    this.buttons.update(line.buttons, { ...NO_KEY_LABELS, toggle: labels.toggle, stop: labels.stop });
+  }
+}
+
+// ---- the panel --------------------------------------------------------------------------------
+
+const TAKES_REQUEST: readonly Phase[] = ["prompt", "done", "failed"];
+
+function placeholder(state: OverlayState): string {
+  if (isRunning(state.phase)) return "Working… Stop it to change course";
+  if (state.phase !== "prompt") return "Follow up";
+  return state.micOn ? "Say or type what to do" : "Type what to do (mic is off)";
+}
+
+/** The whole task: the input on top, then the conversation so far, the steps and the answer. */
+class Panel {
+  readonly node: HTMLElement;
+  private readonly dot: HTMLElement;
+  private readonly status: HTMLElement;
+  /** Buttons built once, whose key caps follow the bindings. */
+  private readonly hinted: [HTMLElement, keyof KeyLabels][] = [];
+  private readonly input: HTMLInputElement;
+  private readonly mic: HTMLButtonElement;
+  private readonly run: HTMLButtonElement;
+  private readonly modesRow: HTMLElement;
+  private readonly modes = new Map<Mode, HTMLButtonElement>();
+  private readonly modeHint: HTMLElement;
+  private readonly turns: HTMLOListElement;
+  private readonly now: HTMLElement;
+  private readonly request: HTMLElement;
+  private readonly elapsed: HTMLElement;
+  private readonly nowButtons: ButtonRow;
+  private readonly steps: HTMLOListElement;
+  private readonly ask: HTMLElement;
+  private readonly question: HTMLElement;
+  private readonly askButtons: ButtonRow;
+  private readonly result: HTMLElement;
+  private readonly answer: HTMLElement;
+  private readonly detail: HTMLElement;
+  private readonly resultButtons: ButtonRow;
+  private shownDraft = "";
+  private shownTurns = -1;
+  private phase: Phase = "idle";
+
+  constructor(emit: Emit) {
+    this.dot = el("span", { class: "dot" });
+    this.status = el("span", { class: "status", "data-part": "status" });
+    const headButton = (spec: ButtonSpec & { key: keyof KeyLabels }): HTMLButtonElement => {
+      const button = buttonFor(spec, emit, "");
+      this.hinted.push([button, spec.key]);
+      return button;
+    };
+    const head = el("div", { class: "panel-head" }, [
+      this.dot,
+      this.status,
+      headButton({ label: "History", intent: { type: "openPane", pane: "history" }, key: "history" }),
+      headButton({ label: "Settings", intent: { type: "openPane", pane: "models" }, key: "settings" }),
+      headButton({ label: "Collapse", intent: { type: "close" }, glyph: "⌃", key: "toggle" }),
+    ]);
+
+    this.input = el("input", { type: "text", class: "field", "data-part": "input", autocomplete: "off", spellcheck: "false" });
+    this.input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") emit({ type: "submit", text: this.input.value });
+      if (event.key === "Escape") emit({ type: "close" });
+    });
+    this.mic = el("button", { type: "button", class: "btn icon mic", "aria-label": "Microphone" }, ["●"]);
+    this.mic.addEventListener("click", () => emit({ type: "toggleMic" }));
+    this.hinted.push([this.mic, "mic"]);
+    this.run = el("button", { type: "button", class: "btn primary" }, ["Run"]);
+    this.run.addEventListener("click", () => emit({ type: "submit", text: this.input.value }));
+    const segments = MODES.map(({ mode, label, hint, key }) => {
+      const button = el("button", { type: "button", class: "segment", title: hint }, [label]);
+      button.addEventListener("click", () => emit({ type: "setMode", mode }));
+      this.modes.set(mode, button);
+      this.hinted.push([button, key]);
+      return button;
+    });
+    this.modeHint = el("span", { class: "mode-hint", "data-part": "mode-hint" });
+    this.modesRow = el("div", { class: "row mode-row" }, [
+      el("div", { class: "modes", role: "group", "aria-label": "Mode" }, segments),
+      this.modeHint,
+    ]);
+
+    this.turns = el("ol", { class: "turns", "data-part": "turns" });
+    this.request = el("span", { class: "request", "data-part": "request" });
+    this.elapsed = el("span", { class: "elapsed", "data-part": "elapsed" });
+    this.nowButtons = new ButtonRow(emit, "actions");
+    this.steps = el("ol", { class: "steps", "data-part": "steps" });
+    this.question = el("p", { class: "question", "data-part": "question" });
+    this.askButtons = new ButtonRow(emit, "actions");
+    this.ask = el("div", { class: "ask" }, [this.question, this.askButtons.node]);
+    this.answer = el("p", { class: "answer", "data-part": "answer" });
+    this.detail = el("p", { class: "detail", "data-part": "detail" });
+    this.resultButtons = new ButtonRow(emit, "actions");
+    this.result = el("div", { class: "result" }, [this.answer, this.detail, this.resultButtons.node]);
+    this.now = el("section", { class: "now", "data-part": "now" }, [
+      el("div", { class: "now-head" }, [this.request, this.elapsed, this.nowButtons.node]),
+      this.steps,
+      this.ask,
+      this.result,
+    ]);
+    const body = el("div", { class: "panel-body" }, [this.turns, this.now]);
+
+    this.node = el("div", { class: "glass panel", "data-part": "panel" }, [
+      head,
+      el("div", { class: "row" }, [this.mic, this.input, this.run]),
+      this.modesRow,
+      body,
+    ]);
+  }
+
+  update(state: OverlayState, labels: KeyLabels): void {
+    setAttr(this.dot, "data-tone", TONES[state.phase]);
+    setText(this.status, STATUS[state.phase]);
+    for (const [button, key] of this.hinted) setHint(button, labels[key]);
+    this.updateInput(state);
+    this.updateTurns(state);
+    this.updateNow(state, labels);
+    this.phase = state.phase;
+  }
+
+  focus(): void {
+    this.input.focus();
+  }
+
+  private updateInput(state: OverlayState): void {
+    const takes = TAKES_REQUEST.includes(state.phase);
+    // What was typed went out as the request: clear it once the task runs.
+    if (TAKES_REQUEST.includes(this.phase) && !takes) this.input.value = "";
+    setAttr(this.input, "placeholder", placeholder(state));
+    if (this.input.disabled === takes) this.input.disabled = !takes;
+    if (this.run.disabled === takes) this.run.disabled = !takes;
+    setAttr(this.mic, "aria-pressed", String(state.micOn));
+    for (const [mode, button] of this.modes) setAttr(button, "aria-pressed", String(mode === state.mode));
+    setText(this.modeHint, MODES.find((m) => m.mode === state.mode)?.hint ?? "");
+    setShown(this.modesRow, takes);
+    if (state.draft !== this.shownDraft) {
+      this.input.value = state.draft;
+      this.shownDraft = state.draft;
+    }
+  }
+
+  private updateTurns(state: OverlayState): void {
+    setShown(this.turns, state.turns.length > 0);
+    if (state.turns.length === this.shownTurns) return;
+    this.shownTurns = state.turns.length;
+    this.turns.replaceChildren(
+      ...state.turns.map((turn) =>
+        el("li", {}, [el("span", { class: "turn-request" }, [turn.request]), el("span", { class: "turn-summary" }, [turn.summary])]),
+      ),
+    );
+  }
+
+  private updateNow(state: OverlayState, labels: KeyLabels): void {
+    const shown = state.phase !== "prompt" && state.request !== "";
+    setShown(this.now, shown);
+    if (!shown) return;
+    const running = isRunning(state.phase);
+    setText(this.request, state.request);
+    setText(this.elapsed, elapsed(state.elapsedMs));
+    this.nowButtons.update(running ? (state.phase === "paused" ? [STOP] : [PAUSE, STOP]) : [], labels);
+    this.updateSteps(state, running);
+    this.updateAsk(state, labels);
+    this.updateResult(state, labels);
+  }
+
+  /** Rows are added as steps come; earlier rows are kept, never drawn again. */
+  private updateSteps(state: OverlayState, running: boolean): void {
+    const rows = this.steps.children;
+    while (rows.length > state.steps.length) rows[rows.length - 1]?.remove();
+    state.steps.forEach((step, i) => {
+      let row = rows[i];
+      if (row === undefined) {
+        row = el("li");
+        this.steps.append(row);
+      }
+      setText(row, step.title);
+      const current = running && i === state.steps.length - 1 && state.phase === "working";
+      setAttr(row, "data-state", current ? "current" : "done");
+      setAttr(row, "aria-current", current ? "step" : null);
+      setAttr(row, "data-dry", step.dry ? "true" : null);
+    });
+    setShown(this.steps, state.steps.length > 0);
+  }
+
+  private updateAsk(state: OverlayState, labels: KeyLabels): void {
+    let text = "";
+    let buttons: ButtonSpec[] = [];
+    if (state.phase === "confirm") {
+      text = state.confirm?.question ?? "";
+      buttons = answerButtons(state);
+    } else if (state.phase === "paused") {
+      text = state.message;
+      buttons = state.resumable ? [RESUME] : [];
+    } else if (state.phase === "guiding") {
+      text = [state.guide?.title ?? "", guideMeta(state)].filter((part) => part !== "").join(" · ");
+      buttons = [guideButton(state)];
+    }
+    setShown(this.ask, text !== "");
+    setText(this.question, text);
+    this.askButtons.update(buttons, labels);
+  }
+
+  private updateResult(state: OverlayState, labels: KeyLabels): void {
+    const finished = state.phase === "done" || state.phase === "failed" || state.phase === "undone";
+    setShown(this.result, finished);
+    setText(this.answer, finished ? state.message : "");
+    setText(this.detail, state.phase === "failed" ? state.detail : "");
+    setShown(this.detail, state.phase === "failed" && state.detail !== "");
+    this.resultButtons.update(state.phase === "failed" ? [RETRY, DISMISS] : state.phase === "done" ? [DISMISS] : [], labels);
+  }
+}
+
+/** Draws the overlay for a state. All behaviour lives in the reducer; this only shows it. `keys` is read on every draw. */
+export function createView(root: HTMLElement, emit: Emit, keys: () => KeyLabels): Show {
+  let pill: Pill | null = null;
+  let panel: Panel | null = null;
+  let focused = false;
+
+  return (state) => {
+    if (root.dataset["phase"] !== state.phase) root.dataset["phase"] = state.phase;
+    if (state.phase === "idle") {
+      if (root.firstChild !== null) root.replaceChildren();
+      focused = false;
+      return;
+    }
+    if (state.phase === "prompt" || state.view === "panel") {
+      panel ??= new Panel(emit);
+      if (root.firstChild !== panel.node) root.replaceChildren(panel.node);
+      panel.update(state, keys());
+      if (state.focused && !focused) panel.focus();
+    } else {
+      pill ??= new Pill(emit);
+      if (root.firstChild !== pill.node) root.replaceChildren(pill.node);
+      pill.update(state, keys());
+    }
+    focused = state.focused;
+  };
+}

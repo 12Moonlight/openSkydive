@@ -1,0 +1,240 @@
+"""Carries out the app's commands against one agent, one task at a time."""
+
+import asyncio
+import logging
+from typing import Callable
+from uuid import uuid4
+
+from .agent_port import AgentPort
+from .authorizer import YOU_MOVED, Authorizer
+from .confirmation import Confirmations
+from .driver import NO_TASK, Driver, Driving
+from .gate import Gate
+from .preamble import with_preamble
+from .keys import READY_TIMEOUT
+from .protocol import Command, Event, StepAnswer
+from .hands_off import HandsOff
+from .run import CALL_ENDED, Run, sends_input
+
+log = logging.getLogger(__name__)
+
+WATCH_EVERY = 0.25  # how often to look for your mouse and keyboard while the agent works
+
+DEFAULT_MODE = "act"
+RECAP = 'Earlier in this task you were asked: "{request}". It ended with: "{summary}". Carry on from there.'
+PAUSED_BY_USER = "Paused"
+DRIVING_OFF = "This bridge cannot be driven by another agent"
+
+
+def _with_recap(command: Command, text: str) -> str:
+    """The follow-up, after what the app says the task asked for and how it ended, when it says."""
+    request = command.fields.get("previous_request")
+    summary = command.fields.get("previous_summary")
+    if not isinstance(request, str) or not request.strip():
+        return text
+    summary = summary.strip() if isinstance(summary, str) and summary.strip() else "no summary"
+    return RECAP.format(request=request.strip(), summary=summary) + "\n\n" + text
+
+
+def _shown_when_refused(mode: str, run: Run) -> Callable[[str, str], None]:
+    """How a step the gate refuses still reaches the user: as the plan, as guidance, or not at all."""
+    if mode == "dry":
+        return lambda title, code: run.planned(title)
+    if mode == "guide":
+        return run.guided
+    return lambda title, code: None
+
+
+class Session:
+    def __init__(
+        self,
+        agent: AgentPort,
+        emit: Callable[[Event], None],
+        confirm: bool = True,
+        confirm_all: bool = False,
+        keys_timeout: float = READY_TIMEOUT,
+        hands_off: HandsOff | None = None,
+        watch_every: float = WATCH_EVERY,
+        screen: tuple[float, float] | None = None,
+        driving: Driving | None = None,
+    ):
+        self._agent = agent
+        self._emit = emit
+        self._confirm = confirm
+        self._confirm_all = confirm_all
+        self._keys_timeout = keys_timeout
+        self._hands_off = hands_off
+        self._watch_every = watch_every
+        self._screen = screen
+        self._driving = driving
+        self._driver: Driver | None = None
+        self._mode = DEFAULT_MODE
+        self._conversations: dict[str, str] = {}
+        self._confirmations = Confirmations()
+        self._unpaused = asyncio.Event()
+        self._unpaused.set()
+        self._run: Run | None = None
+        self._worker: asyncio.Task | None = None
+        self._commands = {
+            "start": self._start,
+            "follow_up": self._follow_up,
+            "stop": self._stop,
+            "pause": self._pause,
+            "resume": self._resume,
+            "answer": self._answer,
+            "set_mode": self._set_mode,
+            "keys_ready": self._keys_ready,
+            "drive": self._drive_task,
+            "step": self._step,
+            "finish": self._finish,
+        }
+
+    async def handle(self, command: Command) -> None:
+        await self._commands[command.type](command)
+
+    async def close(self) -> None:
+        """Stop whatever is running; call when the app goes away."""
+        await self._halt()
+
+    async def _start(self, command: Command) -> None:
+        self._mode = command.mode
+        self._conversations[command.task] = uuid4().hex
+        await self._begin(command.task, with_preamble(self._mode, command.text), self._agent)
+
+    async def _follow_up(self, command: Command) -> None:
+        text = command.text
+        if command.task not in self._conversations:
+            # A bridge started after the task began (for example after a model change)
+            # has no memory of it, so the app says what came before.
+            self._conversations[command.task] = uuid4().hex
+            text = _with_recap(command, text)
+        await self._begin(command.task, with_preamble(self._mode, text), self._agent)
+
+    async def _drive_task(self, command: Command) -> None:
+        """Start a task whose steps come from another agent, one step command at a time."""
+        if self._driving is None:
+            self._emit(Event("failed", {"task": command.task, "reason": DRIVING_OFF, "detail": "nothing changed"}))
+            return
+        self._mode = command.mode
+        self._conversations[command.task] = uuid4().hex
+        await self._begin(command.task, command.text, Driver(self._driving, command.mode))
+
+    async def _step(self, command: Command) -> None:
+        driver = self._driver_of(command.task)
+        if driver is None:
+            if self._driving is not None:
+                self._driving.answer(StepAnswer(command.id, "no_task", note=NO_TASK))
+            return
+        driver.step(command.id, command.title, command.code)
+
+    async def _finish(self, command: Command) -> None:
+        driver = self._driver_of(command.task)
+        if driver is not None:
+            driver.finish(command.summary)
+
+    def _driver_of(self, task: str) -> Driver | None:
+        """The driver of this task while it runs; None for a task the app's own agent runs, or none."""
+        if not self._running() or self._run.task != task:
+            return None
+        return self._driver
+
+    async def _stop(self, command: Command) -> None:
+        await self._halt()
+
+    async def _pause(self, command: Command) -> None:
+        if self._running() and self._unpaused.is_set():
+            self._unpaused.clear()
+            self._run.say("paused", reason=PAUSED_BY_USER, resumable=True)
+
+    async def _resume(self, command: Command) -> None:
+        if self._running() and not self._unpaused.is_set():
+            self._run.say("resumed")
+            if self._hands_off is not None:
+                self._hands_off.started()
+            self._unpaused.set()
+
+    async def _answer(self, command: Command) -> None:
+        if self._hands_off is not None:
+            self._hands_off.started()
+        self._confirmations.answer(command.id, command.allow)
+
+    async def _set_mode(self, command: Command) -> None:
+        self._mode = command.mode
+
+    async def _keys_ready(self, command: Command) -> None:
+        if self._running() and self._run.task == command.task:
+            self._run.keys.ready()
+
+    def _note_own_input(self, kind: str, data: dict) -> None:
+        """The agent's own clicks and keys are not yours: they must not pause it."""
+        if self._hands_off is None:
+            return
+        if kind == "tool_call" and sends_input(data):
+            self._hands_off.acting()
+        elif kind in CALL_ENDED:
+            self._hands_off.acted()
+
+    async def _watch(self, run: Run) -> None:
+        """Pause the moment you use the mouse or keyboard, not only just before a step."""
+        while not run.ended:
+            await asyncio.sleep(self._watch_every)
+            free = self._unpaused.is_set() and not self._confirmations.waiting and not run.ended
+            if free and self._hands_off.user_active():
+                self._unpaused.clear()
+                run.say("paused", reason=YOU_MOVED, resumable=True)
+
+    def _running(self) -> bool:
+        return self._run is not None and not self._run.ended
+
+    async def _begin(self, task: str, request: str, agent: AgentPort) -> None:
+        await self._halt()
+        self._driver = agent if isinstance(agent, Driver) else None
+        self._unpaused.set()
+        run = Run(task, self._emit, self._keys_timeout, screen=self._screen)
+        authorize = Authorizer(
+            run,
+            Gate(self._mode, self._confirm, self._confirm_all),
+            self._confirmations,
+            self._unpaused,
+            on_refused=_shown_when_refused(self._mode, run),
+            on_allowed=run.pointed if self._mode == "guide" else lambda title, code: None,
+            hands_off=self._hands_off,
+        )
+        if self._hands_off is not None:
+            self._hands_off.started()
+        self._run = run
+        run.say("thinking")
+        self._worker = asyncio.create_task(self._drive(agent, run, request, self._conversations[task], authorize))
+
+    async def _halt(self) -> None:
+        """End the current run, if any, and wait until its agent has let go."""
+        if self._run is not None:
+            self._run.stopped()
+        worker, self._worker = self._worker, None
+        if worker is not None:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def _drive(
+        self, agent: AgentPort, run: Run, query: str, conversation_id: str, authorize: Authorizer
+    ) -> None:
+        worker = asyncio.current_task()
+
+        def heard(kind: str, data: dict) -> None:
+            self._note_own_input(kind, data)
+            was_live = not run.ended
+            run.heard(kind, data)
+            if was_live and run.ended:
+                worker.cancel()
+
+        watcher = asyncio.create_task(self._watch(run)) if self._hands_off and self._mode == "act" else None
+        try:
+            summary = await agent.run(query, conversation_id, heard, authorize)
+        except Exception as error:  # noqa: BLE001 - any agent failure is reported, not raised
+            log.error("Agent failed: %s", type(error).__name__)
+            run.failed(error)
+        else:
+            run.done(summary)
+        finally:
+            if watcher is not None:
+                watcher.cancel()

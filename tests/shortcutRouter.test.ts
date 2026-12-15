@@ -1,0 +1,120 @@
+import { describe, expect, it } from "vitest";
+import { initialState, reduce, type OverlayInput, type OverlayState } from "../src/core/overlayState";
+import { activityOf, routeKey, routeShortcut } from "../src/core/shortcutRouter";
+import { defaultBindings } from "../src/core/shortcuts";
+
+const state = (inputs: OverlayInput[]): OverlayState => inputs.reduce(reduce, initialState());
+const started: OverlayInput[] = [{ type: "ui/open" }, { type: "ui/submit", task: "t1", text: "Export", at: 0 }];
+const working = state([...started, { type: "step", task: "t1", n: 1, title: "x", dry: false }]);
+const paused = reduce(working, { type: "paused", task: "t1", reason: "r", resumable: true });
+const asked = reduce(working, { type: "confirm", task: "t1", id: "c1", question: "Send?", allow: "Send" });
+const failed = reduce(working, { type: "failed", task: "t1", reason: "no", detail: "" });
+
+describe("routeShortcut", () => {
+  it("opens the bar from idle", () => {
+    expect(routeShortcut("toggle", initialState())).toEqual({ type: "open" });
+  });
+
+  it("closes the bar when it is open", () => {
+    expect(routeShortcut("toggle", state([{ type: "ui/open" }]))).toEqual({ type: "close" });
+  });
+
+  it("opens the panel over the pill while a task runs or after it ends", () => {
+    expect(routeShortcut("toggle", working)).toEqual({ type: "open" });
+    expect(routeShortcut("toggle", failed)).toEqual({ type: "open" });
+  });
+
+  it("collapses the panel back to the pill when it holds the keyboard", () => {
+    expect(routeShortcut("toggle", reduce(working, { type: "ui/open" }))).toEqual({ type: "close" });
+  });
+
+  it("takes the keyboard when the panel is shown but not focused", () => {
+    const shown = [{ type: "ui/open" }, { type: "ui/submit", task: "t1", text: "Export", at: 0 }] as OverlayInput[];
+    expect(routeShortcut("toggle", shown.reduce(reduce, initialState({ defaultView: "panel" })))).toEqual({ type: "open" });
+  });
+
+  it("pauses a working agent and resumes a paused one", () => {
+    expect(routeShortcut("pause", working)).toEqual({ type: "pause" });
+    expect(routeShortcut("pause", paused)).toEqual({ type: "resume" });
+  });
+
+  it("does not try to resume a pause that only the agent can end", () => {
+    const waiting = reduce(working, { type: "paused", task: "t1", reason: "Waiting", resumable: false });
+    expect(routeShortcut("pause", waiting)).toBeNull();
+  });
+
+  it("does not pause when nothing runs", () => {
+    expect(routeShortcut("pause", initialState())).toBeNull();
+  });
+
+  it("toggles the mic", () => {
+    expect(routeShortcut("mic", initialState())).toEqual({ type: "toggleMic" });
+  });
+
+  it.each([
+    ["modeAct", "act"],
+    ["modeDry", "dry"],
+    ["modeGuide", "guide"],
+  ] as const)("%s selects %s mode", (action, mode) => {
+    expect(routeShortcut(action, initialState())).toEqual({ type: "setMode", mode });
+  });
+
+  it("answers a question, and only when one is asked", () => {
+    expect(routeShortcut("allow", asked)).toEqual({ type: "answer", allow: true });
+    expect(routeShortcut("skip", asked)).toEqual({ type: "answer", allow: false });
+    expect(routeShortcut("allow", working)).toBeNull();
+  });
+
+  it("reruns after a failure", () => {
+    expect(routeShortcut("rerun", failed)).toEqual({ type: "retry" });
+    expect(routeShortcut("rerun", working)).toBeNull();
+  });
+
+  it("stops on Esc twice only while a task runs", () => {
+    expect(routeShortcut("stop", working)).toEqual({ type: "stop" });
+    expect(routeShortcut("stop", initialState())).toBeNull();
+  });
+
+  it("opens History and Settings in their window", () => {
+    expect(routeShortcut("history", initialState())).toEqual({ type: "openPane", pane: "history" });
+    expect(routeShortcut("settings", working)).toEqual({ type: "openPane", pane: "models" });
+  });
+});
+
+describe("routeKey", () => {
+  const mac = defaultBindings("mac");
+
+  it("turns a panel key into what it means right now", () => {
+    expect(routeKey("Cmd+P", mac, working)).toEqual({ type: "pause" });
+    expect(routeKey("Cmd+Enter", mac, asked)).toEqual({ type: "answer", allow: true });
+  });
+
+  it("matches keys whatever order the modifiers come in", () => {
+    const bindings = { ...mac, pause: "Ctrl+Alt+K" };
+    expect(routeKey("Alt+Ctrl+K", bindings, working)).toEqual({ type: "pause" });
+  });
+
+  it("means nothing for a panel key whose action does not apply now", () => {
+    expect(routeKey("Cmd+Enter", mac, working)).toBeNull();
+  });
+
+  it("leaves the global open key to the shell, which already handled it", () => {
+    expect(routeKey("Alt+Space", mac, working)).toBeNull();
+  });
+
+  it("means nothing for keys no action is bound to", () => {
+    expect(routeKey("Cmd+K", mac, working)).toBeNull();
+  });
+});
+
+describe("activityOf", () => {
+  it("is idle, prompt or running", () => {
+    expect(activityOf(initialState())).toBe("idle");
+    expect(activityOf(state([{ type: "ui/open" }]))).toBe("prompt");
+    expect(activityOf(working)).toBe("running");
+  });
+
+  it("counts a finished task still on screen as prompt-level, so it can be answered by keys", () => {
+    expect(activityOf(failed)).toBe("prompt");
+  });
+});

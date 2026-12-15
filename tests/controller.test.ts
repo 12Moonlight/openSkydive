@@ -1,0 +1,223 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AgentCommand, AgentEvent } from "../src/core/protocol";
+import type { OverlayState } from "../src/core/overlayState";
+import type { AgentTransport, EventListener } from "../src/transport/transport";
+import { Controller } from "../src/ui/controller";
+
+class RecordingTransport implements AgentTransport {
+  sent: AgentCommand[] = [];
+  private listener: EventListener = () => {};
+  send(command: AgentCommand): void {
+    this.sent.push(command);
+  }
+  onEvent(listener: EventListener): () => void {
+    this.listener = listener;
+    return () => {};
+  }
+  deliver(event: AgentEvent): void {
+    this.listener(event);
+  }
+}
+
+let transport: RecordingTransport;
+let shown: OverlayState[];
+let controller: Controller;
+let now: number;
+let opened: string[];
+const last = (): OverlayState => shown.at(-1) as OverlayState;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  transport = new RecordingTransport();
+  shown = [];
+  now = 1_000;
+  opened = [];
+  let id = 0;
+  controller = new Controller({
+    transport,
+    render: (state) => shown.push(state),
+    clock: () => now,
+    newTaskId: () => `t${++id}`,
+    openPane: (pane) => opened.push(pane),
+  });
+});
+afterEach(() => vi.useRealTimers());
+
+const start = (text = "Export this report"): void => {
+  controller.handle({ type: "open" });
+  controller.handle({ type: "submit", text });
+};
+
+describe("Controller", () => {
+  it("opens a Settings pane without changing the overlay", () => {
+    const before = shown.length;
+    controller.handle({ type: "openPane", pane: "history" });
+    expect(opened).toEqual(["history"]);
+    expect(shown).toHaveLength(before);
+  });
+
+  it("renders the idle state at once", () => {
+    expect(last().phase).toBe("idle");
+  });
+
+  it("starts a task in the chosen mode", () => {
+    controller.handle({ type: "open" });
+    controller.handle({ type: "setMode", mode: "dry" });
+    controller.handle({ type: "submit", text: "Export this report" });
+    expect(transport.sent).toEqual([{ type: "start", task: "t1", text: "Export this report", mode: "dry" }]);
+    expect(last().phase).toBe("thinking");
+  });
+
+  it("starts a task another agent drives, in the chosen mode, as a drive command", () => {
+    controller.handle({ type: "open" });
+    controller.handle({ type: "setMode", mode: "guide" });
+    controller.handle({ type: "drive", text: "Mail the report to Dana" });
+    expect(transport.sent).toEqual([{ type: "drive", task: "t1", text: "Mail the report to Dana", mode: "guide" }]);
+    expect(last().phase).toBe("thinking");
+  });
+
+  it("does not drive while a task runs", () => {
+    start();
+    controller.handle({ type: "drive", text: "Something else" });
+    expect(transport.sent.map((c) => c.type)).toEqual(["start"]);
+  });
+
+  it("sends nothing for an empty request", () => {
+    controller.handle({ type: "open" });
+    controller.handle({ type: "submit", text: "  " });
+    expect(transport.sent).toEqual([]);
+  });
+
+  it("shows what the agent reports", () => {
+    start();
+    transport.deliver({ type: "step", task: "t1", n: 1, title: "Clicking Export", dry: false });
+    expect(last()).toMatchObject({ phase: "working", step: { title: "Clicking Export" } });
+  });
+
+  it("continues the same conversation for a follow-up", () => {
+    start();
+    transport.deliver({ type: "done", task: "t1", summary: "ok", steps: 1 });
+    controller.handle({ type: "open" });
+    controller.handle({ type: "submit", text: "Now email it" });
+    expect(transport.sent.at(-1)).toEqual({
+      type: "follow_up",
+      task: "t1",
+      text: "Now email it",
+      previous_request: "Export this report", previous_summary: "ok",
+    });
+  });
+
+  it("says what the task asked and how it ended, for a bridge that was restarted since", () => {
+    start("Export the Q3 report");
+    transport.deliver({ type: "done", task: "t1", summary: "Saved Q3.pdf to Desktop", steps: 2 });
+    controller.handle({ type: "open" });
+    controller.handle({ type: "submit", text: "Now email it" });
+    expect(transport.sent.at(-1)).toMatchObject({
+      previous_request: "Export the Q3 report",
+      previous_summary: "Saved Q3.pdf to Desktop",
+    });
+  });
+
+  it("tells the agent the new mode before a follow-up in another mode", () => {
+    start();
+    transport.deliver({ type: "done", task: "t1", summary: "ok", steps: 1 });
+    controller.handle({ type: "open" });
+    controller.handle({ type: "setMode", mode: "guide" });
+    controller.handle({ type: "submit", text: "How do I export?" });
+    expect(transport.sent.slice(-2)).toEqual([
+      { type: "set_mode", mode: "guide" },
+      { type: "follow_up", task: "t1", text: "How do I export?", previous_request: "Export this report", previous_summary: "ok" },
+    ]);
+  });
+
+  it("sends no mode for a follow-up in the same mode", () => {
+    start();
+    transport.deliver({ type: "done", task: "t1", summary: "ok", steps: 1 });
+    controller.handle({ type: "open" });
+    controller.handle({ type: "submit", text: "Now email it" });
+    expect(transport.sent.map((c) => c.type)).toEqual(["start", "follow_up"]);
+  });
+
+  it("stops the task and goes idle", () => {
+    start();
+    controller.handle({ type: "stop" });
+    expect(transport.sent.at(-1)).toEqual({ type: "stop", task: "t1" });
+    expect(last().phase).toBe("idle");
+  });
+
+  it("sends no stop when nothing is running", () => {
+    controller.handle({ type: "stop" });
+    expect(transport.sent).toEqual([]);
+  });
+
+  it("pauses and resumes the agent", () => {
+    start();
+    controller.handle({ type: "pause" });
+    controller.handle({ type: "resume" });
+    expect(transport.sent.slice(1)).toEqual([
+      { type: "pause", task: "t1" },
+      { type: "resume", task: "t1" },
+    ]);
+  });
+
+  it("answers the question that was asked", () => {
+    start();
+    transport.deliver({ type: "confirm", task: "t1", id: "c7", question: "Send?", allow: "Send" });
+    controller.handle({ type: "answer", allow: false });
+    expect(transport.sent.at(-1)).toEqual({ type: "answer", task: "t1", id: "c7", allow: false });
+    expect(last().phase).toBe("thinking");
+  });
+
+  it("ignores an answer when nothing was asked", () => {
+    start();
+    controller.handle({ type: "answer", allow: true });
+    expect(transport.sent).toHaveLength(1);
+  });
+
+  it("retries the same request as a fresh task after a failure", () => {
+    start("Export this report");
+    transport.deliver({ type: "failed", task: "t1", reason: "no", detail: "" });
+    controller.handle({ type: "retry" });
+    expect(transport.sent.at(-1)).toEqual({ type: "start", task: "t2", text: "Export this report", mode: "act" });
+  });
+
+  it("counts elapsed time while a task runs", () => {
+    start();
+    now = 4_000;
+    vi.advanceTimersByTime(1_000);
+    expect(last().elapsedMs).toBe(3_000);
+  });
+
+  it("moves through guide pointers without telling the agent", () => {
+    controller.handle({ type: "open" });
+    controller.handle({ type: "setMode", mode: "guide" });
+    controller.handle({ type: "submit", text: "How do I export?" });
+    const mark = { type: "guide", task: "t1", total: 2, shape: "circle", x: 1, y: 2, w: 3, h: 4, label: "" } as const;
+    transport.deliver({ ...mark, n: 1, title: "First" });
+    transport.deliver({ ...mark, n: 2, title: "Second" });
+    controller.handle({ type: "guideNext" });
+    expect(last().guide?.title).toBe("Second");
+    expect(transport.sent).toHaveLength(1);
+  });
+
+  it("puts heard words in the bar", () => {
+    controller.handle({ type: "open" });
+    controller.hear("export this");
+    expect(last().draft).toBe("export this");
+  });
+
+  it("toggles between closed and open from the hotkey", () => {
+    controller.toggle();
+    expect(last().phase).toBe("prompt");
+    controller.toggle();
+    expect(last().phase).toBe("idle");
+  });
+
+  it("stops listening and ticking when disposed", () => {
+    start();
+    controller.dispose();
+    const count = shown.length;
+    vi.advanceTimersByTime(5_000);
+    expect(shown).toHaveLength(count);
+  });
+});

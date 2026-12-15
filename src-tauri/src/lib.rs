@@ -1,0 +1,20 @@
+pub mod agent;
+mod app;
+pub mod backend;
+pub mod dev_home;
+pub mod esc_esc;
+pub mod focus;
+pub mod history;
+pub mod key_hold;
+pub mod keys;
+pub mod layout;
+pub mod login_env;
+pub mod mcp_mode;
+pub mod model_ref;
+pub mod permissions;
+pub mod remote;
+pub mod settings;
+pub mod shortcuts;
+pub mod tracker;
+
+pub use app::run;

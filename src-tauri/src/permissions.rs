@@ -1,0 +1,186 @@
+//! What macOS lets the agent do. The agent sees and uses apps through the computer-use helper
+//! (Jiuwen CUA), so the permissions belong to that helper; its own command reports and asks for them.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::backend::python;
+use crate::login_env::run_with_timeout;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Permissions {
+    /// Accessibility, which also covers sending clicks and keys.
+    pub accessibility: bool,
+    /// Screen Recording.
+    pub screen: bool,
+}
+
+impl Permissions {
+    pub const ALL: Self = Self {
+        accessibility: true,
+        screen: true,
+    };
+
+    pub fn all(&self) -> bool {
+        self.accessibility && self.screen
+    }
+}
+
+/// How long a check or a request may take before it is given up on.
+pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The status line the helper's command prints, among whatever else it prints.
+pub fn parse(output: &str) -> Option<Permissions> {
+    let value = output
+        .lines()
+        .filter(|line| line.trim_start().starts_with('{'))
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())?;
+    let flag = |name: &str| value.get(name).and_then(Value::as_bool);
+    Some(Permissions {
+        accessibility: flag("accessibility")? && flag("input").unwrap_or(true),
+        screen: flag("screenCapture")?,
+    })
+}
+
+/// The helper's `computer-use-permissions` command, run through the bridge's Python. Installed
+/// console scripts name the interpreter by an absolute path, which a bundled runtime does not keep.
+const HELPER: &str =
+    "import sys; from computer_use_native_tools.native import permissions_cli; sys.exit(permissions_cli())";
+
+/// The program and arguments that run the permission helper, asking for permissions when `request`.
+pub fn helper(bridge_dir: &Path, request: bool) -> (PathBuf, Vec<&'static str>) {
+    let python = python(bridge_dir, false);
+    let mut args = python.flags.to_vec();
+    args.extend(["-c", HELPER]);
+    if request {
+        args.push("--request");
+    }
+    (python.program, args)
+}
+
+/// What is granted now. Only macOS asks; elsewhere everything counts as granted.
+pub fn check(bridge_dir: &Path) -> Result<Permissions, String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(Permissions::ALL);
+    }
+    let (program, args) = helper(bridge_dir, false);
+    let output = run_with_timeout(&program.to_string_lossy(), &args, TIMEOUT)
+        .ok_or_else(|| "Couldn't check permissions: run scripts/start.sh once to set up the agent.".to_string())?;
+    parse(&output).ok_or_else(|| "Couldn't read the permission check.".to_string())
+}
+
+/// Opens System Settings at the first missing permission, with the helper's guide beside it.
+pub fn request(bridge_dir: &Path) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let (program, args) = helper(bridge_dir, true);
+    run_with_timeout(&program.to_string_lossy(), &args, TIMEOUT)
+        .map(|_| ())
+        .ok_or_else(|| "Couldn't open System Settings.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: &str = r#"{"accessibility":false,"executable":"/x/Jiuwen CUA.app/Contents/MacOS/computer-use-driver","input":false,"screenCapture":false}"#;
+
+    #[test]
+    fn reads_what_is_missing() {
+        assert_eq!(
+            parse(NONE),
+            Some(Permissions {
+                accessibility: false,
+                screen: false
+            })
+        );
+    }
+
+    #[test]
+    fn reads_the_status_among_other_lines() {
+        let output = "warning: something\n{\"accessibility\":true,\"input\":true,\"screenCapture\":true}\nmore\n";
+        assert_eq!(parse(output), Some(Permissions::ALL));
+    }
+
+    #[test]
+    fn accessibility_counts_only_when_input_is_allowed_too() {
+        let status = parse(r#"{"accessibility":true,"input":false,"screenCapture":true}"#).unwrap();
+        assert!(!status.accessibility && status.screen);
+    }
+
+    #[test]
+    fn an_older_helper_without_input_is_read_by_accessibility_alone() {
+        let status = parse(r#"{"accessibility":true,"screenCapture":false}"#).unwrap();
+        assert!(status.accessibility && !status.screen);
+    }
+
+    #[test]
+    fn output_without_a_status_is_none() {
+        assert_eq!(parse("Traceback (most recent call last):"), None);
+        assert_eq!(parse(r#"{"accessibility":true}"#), None);
+    }
+
+    #[test]
+    fn all_means_both() {
+        assert!(Permissions::ALL.all());
+        assert!(!Permissions {
+            accessibility: true,
+            screen: false
+        }
+        .all());
+    }
+
+    #[test]
+    fn the_helper_runs_through_the_python_that_runs_the_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, args) = helper(dir.path(), false);
+        assert_eq!(program, python(dir.path(), false).program);
+        assert_eq!(args[..4], ["-B", "-s", "-E", "-c"]);
+        assert!(args[4].contains("permissions_cli"));
+        assert_eq!(args.len(), 5);
+    }
+
+    /// A bridge whose Python prints a granted status, and records `--request` in a file when asked.
+    #[cfg(target_os = "macos")]
+    fn fake_bridge() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(".venv").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *--request) touch '{}';; esac\necho '{{\"accessibility\":true,\"screenCapture\":true}}'\n",
+            dir.path().join("requested").display()
+        );
+        std::fs::write(bin.join("python"), script).unwrap();
+        std::fs::set_permissions(bin.join("python"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn checking_reads_the_status_without_asking() {
+        let dir = fake_bridge();
+        assert_eq!(check(dir.path()), Ok(Permissions::ALL));
+        assert!(!dir.path().join("requested").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn requesting_asks_the_helper_to_open_settings() {
+        let dir = fake_bridge();
+        assert_eq!(request(dir.path()), Ok(()));
+        assert!(dir.path().join("requested").exists());
+    }
+
+    #[test]
+    fn asking_for_permissions_passes_request_to_the_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, args) = helper(dir.path(), true);
+        assert_eq!(args.last(), Some(&"--request"));
+    }
+}

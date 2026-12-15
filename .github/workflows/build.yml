@@ -1,0 +1,103 @@
+# Builds the installers: a DMG on macOS, a setup .exe on Windows, and a .deb and an AppImage on Linux.
+# Download them from the run's artifacts. A v* tag also publishes the DMG and the .exe as a GitHub Release,
+# under the names the README's download buttons use.
+name: Build installers
+
+# Pull requests build only when they touch the native shell or the build scripts: macOS minutes cost 10x Linux.
+on:
+  pull_request:
+    paths:
+      - "src-tauri/**"
+      - "bridge/**"
+      - "scripts/build-*"
+      - "scripts/bundle-runtime.*"
+      - "scripts/check_runtime.py"
+      - "scripts/patch-computer-use.sh"
+      - "scripts/linux-packages.txt"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos-dmg
+            path: src-tauri/target/release/bundle/dmg/*.dmg
+          - os: windows-latest
+            name: windows-exe
+            path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          # The oldest supported Ubuntu, so the AppImage runs on systems with an older glibc too.
+          - os: ubuntu-22.04
+            name: linux-deb-appimage
+            path: |
+              src-tauri/target/release/bundle/deb/*.deb
+              src-tauri/target/release/bundle/appimage/*.AppImage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+      - name: Linux build packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          xargs -a scripts/linux-packages.txt sudo apt-get install -y -qq
+      - run: npm ci
+      - name: Build the DMG
+        if: runner.os == 'macOS'
+        run: scripts/build-dmg.sh
+      - name: Build the setup .exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/build-exe.ps1
+      - name: Build the .deb and AppImage
+        if: runner.os == 'Linux'
+        run: scripts/build-linux.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.path }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp artifacts/macos-dmg/*.dmg openSkydive-macOS.dmg
+          cp artifacts/windows-exe/*-setup.exe openSkydive-Windows-setup.exe
+          gh release create "$GITHUB_REF_NAME" openSkydive-macOS.dmg openSkydive-Windows-setup.exe \
+            --repo "$GITHUB_REPOSITORY" --title "openSkydive $GITHUB_REF_NAME" --generate-notes

@@ -1,0 +1,759 @@
+import asyncio
+import json
+
+import pytest
+
+from openskydive_bridge.fake_agent import FakeAgent
+from openskydive_bridge.preamble import mode_preamble
+from openskydive_bridge.protocol import Event, parse_command
+from openskydive_bridge.session import Session
+
+READ = ("Reading the window", "app.read()")
+CLICK = ("Clicking Export", "app.element(3).click()")
+SEND = ("Send the reply", "app.element(5).click()")
+SLOW = 30
+
+
+def slowly(*script):
+    async def run(on_event, authorize):
+        return await FakeAgent(script, step_delay=SLOW).run("", "", on_event, authorize)
+
+    return run
+
+
+def command(kind, **fields):
+    parsed = parse_command(json.dumps({"dir": "command", "type": kind, **fields}))
+    assert parsed is not None
+    return parsed
+
+
+def acting(text):
+    return mode_preamble("act") + "\n\n" + text
+
+
+def event(kind, **fields):
+    return Event(kind, {"task": "t1", **fields})
+
+
+class Overlay:
+    """Stands where the app does: sends commands and collects the events."""
+
+    def __init__(self, agent, confirm=True, confirm_all=False, keys_timeout=1.0, hands_off=None, watch_every=0.005):
+        self.events = []
+        self.session = Session(
+            agent,
+            self.events.append,
+            confirm=confirm,
+            confirm_all=confirm_all,
+            keys_timeout=keys_timeout,
+            hands_off=hands_off,
+            watch_every=watch_every,
+        )
+
+    async def send(self, kind, **fields):
+        await self.session.handle(command(kind, **fields))
+
+    async def start(self, mode="act", task="t1"):
+        await self.send("start", task=task, text="Export this report", mode=mode)
+
+    def of(self, kind):
+        return [e for e in self.events if e.type == kind]
+
+    async def until(self, kind, count=1):
+        async with asyncio.timeout(2):
+            while len(self.of(kind)) < count:
+                await asyncio.sleep(0.001)
+
+    async def quiet(self):
+        await asyncio.sleep(0.03)
+        return list(self.events)
+
+
+class Scripted:
+    """An agent whose run is whatever each test needs it to be."""
+
+    def __init__(self, *runs):
+        self._runs = list(runs)
+        self.conversations = []
+        self.cancelled = False
+
+    async def run(self, query, conversation_id, on_event, authorize):
+        self.conversations.append((query, conversation_id))
+        try:
+            return await self._runs.pop(0)(on_event, authorize)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
+def fails(message, after=()):
+    async def run(on_event, authorize):
+        for title, code in after:
+            on_event("tool_call", {"name": "computer_use", "arguments": {"title": title, "code": code}})
+        raise RuntimeError(message)
+
+    return run
+
+
+def plays(*script):
+    async def run(on_event, authorize):
+        return await FakeAgent(script).run("", "", on_event, authorize)
+
+    return run
+
+
+async def test_start_thinks_then_reports_each_step_and_finishes():
+    overlay = Overlay(FakeAgent([READ, CLICK]))
+    await overlay.start()
+    await overlay.until("done")
+    assert overlay.events == [
+        event("thinking"),
+        event("step", n=1, title="Reading the window", dry=False),
+        event("thinking"),
+        event("step", n=2, title="Clicking Export", dry=False),
+        event("thinking"),
+        event("done", summary="Finished all 2 steps", steps=2),
+    ]
+
+
+async def test_start_returns_while_the_agent_is_still_working():
+    overlay = Overlay(FakeAgent([READ], step_delay=SLOW))
+    await overlay.start()
+    assert overlay.events[0] == event("thinking") and not overlay.of("done")
+    await overlay.session.close()
+
+
+async def test_an_agent_error_becomes_a_failure_with_its_message():
+    overlay = Overlay(Scripted(fails("Couldn't find Export in Ledger")))
+    await overlay.start()
+    await overlay.until("failed")
+    assert overlay.events[-1] == event("failed", reason="Couldn't find Export in Ledger", detail="nothing changed")
+
+
+async def test_a_failure_after_input_says_something_may_have_changed():
+    overlay = Overlay(Scripted(fails("The window closed", after=[CLICK])))
+    await overlay.start()
+    await overlay.until("failed")
+    assert overlay.events[-1].fields["detail"] == "something may have changed; check the app"
+
+
+async def test_a_failure_after_only_looking_says_nothing_changed():
+    overlay = Overlay(Scripted(fails("The window closed", after=[READ])))
+    await overlay.start()
+    await overlay.until("failed")
+    assert overlay.events[-1].fields["detail"] == "nothing changed"
+
+
+async def test_an_error_without_a_message_still_gets_a_plain_sentence():
+    overlay = Overlay(Scripted(fails("")))
+    await overlay.start()
+    await overlay.until("failed")
+    assert overlay.events[-1].fields["reason"] == "The agent stopped unexpectedly"
+
+
+async def test_a_failure_reason_is_one_line_and_never_a_traceback():
+    overlay = Overlay(Scripted(fails("Model refused\nTraceback (most recent call last):\n  File x")))
+    await overlay.start()
+    await overlay.until("failed")
+    assert overlay.events[-1].fields["reason"] == "Model refused"
+
+
+async def test_the_session_can_start_again_after_a_failure():
+    overlay = Overlay(Scripted(fails("No model"), plays(READ)))
+    await overlay.start()
+    await overlay.until("failed")
+    await overlay.start(task="t2")
+    await overlay.until("done")
+    assert overlay.events[-1] == Event("done", {"task": "t2", "summary": "Finished all 1 steps", "steps": 1})
+
+
+async def test_a_tool_transport_error_fails_the_task_once_and_ends_the_run():
+    async def run(on_event, authorize):
+        on_event("tool_error", {"name": "computer_use", "error": "driver exited", "effect": "possible"})
+        await asyncio.sleep(0)
+        on_event("tool_call", {"name": "computer_use", "arguments": {"title": "Clicking on", "code": "x"}})
+        return "carried on anyway"
+
+    agent = Scripted(run)
+    overlay = Overlay(agent)
+    await overlay.start()
+    assert await overlay.quiet() == [
+        event("thinking"),
+        event("failed", reason="driver exited", detail="something may have changed; check the app"),
+    ]
+    assert agent.cancelled
+
+
+async def test_stop_cancels_the_agent_and_says_stopped_once():
+    overlay = Overlay(Scripted(slowly(READ, CLICK)))
+    await overlay.start()
+    await overlay.until("step")
+    await overlay.send("stop", task="t1")
+    await overlay.send("stop", task="t1")
+    assert overlay.of("stopped") == [event("stopped")]
+
+
+async def test_nothing_follows_stopped_for_that_task():
+    agent = Scripted(slowly(READ, CLICK))
+    overlay = Overlay(agent)
+    await overlay.start()
+    await overlay.until("step")
+    await overlay.send("stop", task="t1")
+    assert (await overlay.quiet())[-1] == event("stopped") and agent.cancelled
+
+
+async def test_an_agent_that_keeps_talking_while_it_is_cancelled_is_not_heard():
+    async def run(on_event, authorize):
+        try:
+            await asyncio.sleep(SLOW)
+        finally:
+            on_event("tool_result", {"name": "computer_use", "result": {}})
+
+    overlay = Overlay(Scripted(run))
+    await overlay.start()
+    await asyncio.sleep(0.01)
+    await overlay.send("stop", task="t1")
+    assert await overlay.quiet() == [event("thinking"), event("stopped")]
+
+
+async def test_stop_with_nothing_running_says_nothing():
+    overlay = Overlay(FakeAgent([READ]))
+    await overlay.send("stop", task="t1")
+    assert overlay.events == []
+
+
+async def test_stop_after_the_task_finished_says_nothing():
+    overlay = Overlay(FakeAgent([READ]))
+    await overlay.start()
+    await overlay.until("done")
+    await overlay.send("stop", task="t1")
+    assert not overlay.of("stopped")
+
+
+async def test_a_follow_up_continues_the_same_conversation_under_the_same_task():
+    agent = Scripted(plays(READ, CLICK), plays(READ))
+    overlay = Overlay(agent)
+    await overlay.start()
+    await overlay.until("done")
+    await overlay.send("follow_up", task="t1", text="Now email it")
+    await overlay.until("done", 2)
+    (first_query, first_conversation), (second_query, second_conversation) = agent.conversations
+    assert (first_query, second_query) == (acting("Export this report"), acting("Now email it"))
+    assert first_conversation == second_conversation
+    assert overlay.events[-3:] == [
+        event("step", n=1, title="Reading the window", dry=False),
+        event("thinking"),
+        event("done", summary="Finished all 1 steps", steps=1),
+    ]
+
+
+async def test_separate_tasks_are_separate_conversations():
+    agent = Scripted(plays(READ), plays(READ))
+    overlay = Overlay(agent)
+    await overlay.start(task="t1")
+    await overlay.until("done")
+    await overlay.start(task="t2")
+    await overlay.until("done", 2)
+    assert agent.conversations[0][1] != agent.conversations[1][1]
+
+
+async def test_a_second_start_stops_the_first_before_it_begins():
+    agent = Scripted(slowly(READ), plays(READ))
+    overlay = Overlay(agent)
+    await overlay.start(task="t1")
+    await overlay.until("step")
+    await overlay.start(task="t2")
+    await overlay.until("done")
+    assert overlay.events[2:4] == [event("stopped"), Event("thinking", {"task": "t2"})]
+    assert [e.fields["task"] for e in overlay.events[4:]] == ["t2", "t2", "t2"]
+
+
+async def test_a_dry_run_looks_but_only_shows_the_input_it_would_send():
+    overlay = Overlay(FakeAgent([READ, CLICK]))
+    await overlay.start(mode="dry")
+    await overlay.until("done")
+    assert overlay.events == [
+        event("thinking"),
+        event("step", n=1, title="Reading the window", dry=False),
+        event("thinking"),
+        event("step", n=2, title="Clicking Export", dry=True),
+        event("done", summary="Finished 1 of 2 steps", steps=2),
+    ]
+
+
+def guidance(n, title):
+    return event("guide", n=n, total=0, title=title, shape="none", x=0, y=0, w=0, h=0, label=title)
+
+
+async def test_guide_mode_shows_refused_input_as_guidance_one_step_at_a_time():
+    overlay = Overlay(FakeAgent([READ, ("Click File", "app.element(2).click()"), ("Click Export", "app.element(7).click()")]))
+    await overlay.start(mode="guide")
+    await overlay.until("done")
+    assert overlay.events == [
+        event("thinking"),
+        event("step", n=1, title="Reading the window", dry=False),
+        event("thinking"),
+        guidance(1, "Click File"),
+        guidance(2, "Click Export"),
+        event("done", summary="Finished 1 of 3 steps", steps=1),
+    ]
+
+
+async def test_guidance_numbering_restarts_with_each_run():
+    overlay = Overlay(Scripted(plays(CLICK), plays(CLICK)))
+    await overlay.start(mode="guide")
+    await overlay.until("done")
+    await overlay.send("follow_up", task="t1", text="Again")
+    await overlay.until("done", 2)
+    assert overlay.of("guide") == [guidance(1, "Clicking Export"), guidance(1, "Clicking Export")]
+
+
+async def test_acting_never_shows_guidance():
+    overlay = Overlay(FakeAgent([CLICK]))
+    await overlay.start(mode="act")
+    await overlay.until("done")
+    assert not overlay.of("guide")
+
+
+@pytest.mark.parametrize("mode", ["dry", "guide"])
+async def test_the_model_is_told_how_to_behave_in_a_mode_that_does_not_act(mode):
+    agent = Scripted(plays(), plays())
+    overlay = Overlay(agent)
+    await overlay.start(mode=mode)
+    await overlay.until("done")
+    await overlay.send("follow_up", task="t1", text="Now email it")
+    await overlay.until("done", 2)
+    assert [query for query, _ in agent.conversations] == [
+        mode_preamble(mode) + "\n\nExport this report", mode_preamble(mode) + "\n\nNow email it",
+    ]
+
+
+async def test_a_guide_hint_from_the_agent_reaches_the_overlay():
+    hint = {"n": 1, "total": 2, "title": "Click Export, top right", "shape": "circle",
+            "x": 1088, "y": 295, "w": 116, "h": 56, "label": "1 · Click here"}
+
+    async def run(on_event, authorize):
+        on_event("guide", hint)
+        return "Showed 1 hint"
+
+    overlay = Overlay(Scripted(run))
+    await overlay.start(mode="guide")
+    await overlay.until("done")
+    assert overlay.events[1] == event("guide", **hint)
+
+
+async def test_a_risky_step_asks_first_and_runs_when_allowed():
+    overlay = Overlay(FakeAgent([SEND]))
+    await overlay.start()
+    await overlay.until("confirm")
+    assert await overlay.quiet() == [
+        event("thinking"), event("confirm", id="c1", question="Send the reply?", allow="Send"),
+    ]
+    await overlay.send("answer", task="t1", id="c1", allow=True)
+    await overlay.until("done")
+    assert overlay.events[2:] == [
+        event("step", n=1, title="Send the reply", dry=False),
+        event("thinking"),
+        event("done", summary="Finished all 1 steps", steps=1),
+    ]
+
+
+async def test_a_risky_step_is_left_out_when_the_user_says_no():
+    overlay = Overlay(FakeAgent([SEND]))
+    await overlay.start()
+    await overlay.until("confirm")
+    await overlay.send("answer", task="t1", id="c1", allow=False)
+    await overlay.until("done")
+    assert overlay.events[2:] == [event("done", summary="Finished 0 of 1 steps", steps=0)]
+
+
+async def test_an_answer_to_another_question_does_not_count():
+    overlay = Overlay(FakeAgent([SEND]))
+    await overlay.start()
+    await overlay.until("confirm")
+    await overlay.send("answer", task="t1", id="c9", allow=True)
+    assert not [e for e in await overlay.quiet() if e.type == "step"]
+    await overlay.session.close()
+
+
+async def test_with_confirmations_off_a_risky_step_just_runs():
+    overlay = Overlay(FakeAgent([SEND]), confirm=False)
+    await overlay.start()
+    await overlay.until("done")
+    assert not overlay.of("confirm") and overlay.of("step")
+
+
+async def test_stop_while_a_question_is_open_ends_the_task_and_a_late_answer_does_nothing():
+    overlay = Overlay(FakeAgent([SEND]))
+    await overlay.start()
+    await overlay.until("confirm")
+    await overlay.send("stop", task="t1")
+    await overlay.send("answer", task="t1", id="c1", allow=True)
+    assert (await overlay.quiet())[-1] == event("stopped")
+
+
+async def test_pause_holds_the_next_step_until_resume():
+    overlay = Overlay(FakeAgent([READ, CLICK], step_delay=0.01))
+    await overlay.start()
+    await overlay.until("step")
+    await overlay.send("pause", task="t1")
+    held = await overlay.quiet()
+    assert event("paused", reason="Paused", resumable=True) in held and len(overlay.of("step")) == 1
+    await overlay.send("resume", task="t1")
+    await overlay.until("done")
+    after = overlay.events[len(held):]
+    assert after[0] == event("resumed") and after[1] == event("step", n=2, title="Clicking Export", dry=False)
+
+
+async def test_pause_twice_says_paused_once():
+    overlay = Overlay(FakeAgent([READ], step_delay=SLOW))
+    await overlay.start()
+    await overlay.until("step")
+    await overlay.send("pause", task="t1")
+    await overlay.send("pause", task="t1")
+    assert len(overlay.of("paused")) == 1
+    await overlay.session.close()
+
+
+async def test_pause_and_resume_with_nothing_running_say_nothing():
+    overlay = Overlay(FakeAgent([READ]))
+    await overlay.send("pause", task="t1")
+    await overlay.send("resume", task="t1")
+    assert overlay.events == []
+
+
+async def test_resume_without_a_pause_says_nothing():
+    overlay = Overlay(FakeAgent([READ], step_delay=SLOW))
+    await overlay.start()
+    await overlay.send("resume", task="t1")
+    assert not overlay.of("resumed")
+    await overlay.session.close()
+
+
+async def test_a_new_task_does_not_inherit_a_pause():
+    agent = Scripted(slowly(READ), plays(READ))
+    overlay = Overlay(agent)
+    await overlay.start(task="t1")
+    await overlay.until("step")
+    await overlay.send("pause", task="t1")
+    await overlay.start(task="t2")
+    await overlay.until("done")
+    assert overlay.events[-1] == Event("done", {"task": "t2", "summary": "Finished all 1 steps", "steps": 1})
+
+
+async def test_start_uses_its_own_mode_whatever_was_set_before():
+    overlay = Overlay(FakeAgent([CLICK]))
+    await overlay.send("set_mode", mode="dry")
+    await overlay.start(mode="act")
+    await overlay.until("done")
+    assert overlay.of("step") == [event("step", n=1, title="Clicking Export", dry=False)]
+
+
+async def test_set_mode_applies_to_what_runs_next():
+    overlay = Overlay(Scripted(plays(CLICK), plays(CLICK)))
+    await overlay.start(mode="act")
+    await overlay.until("done")
+    await overlay.send("set_mode", mode="dry")
+    await overlay.send("follow_up", task="t1", text="Again")
+    await overlay.until("done", 2)
+    assert overlay.of("step")[-1] == event("step", n=1, title="Clicking Export", dry=True)
+
+
+async def test_set_mode_does_not_change_a_run_already_under_way():
+    overlay = Overlay(FakeAgent([READ, CLICK], step_delay=0.01))
+    await overlay.start(mode="act")
+    await overlay.until("step")
+    await overlay.send("set_mode", mode="dry")
+    await overlay.until("done")
+    assert overlay.of("step")[-1] == event("step", n=2, title="Clicking Export", dry=False)
+
+
+async def test_closing_the_session_cancels_the_agent():
+    agent = Scripted(lambda on_event, authorize: asyncio.sleep(SLOW))
+    overlay = Overlay(agent)
+    await overlay.start()
+    await asyncio.sleep(0.01)
+    await overlay.session.close()
+    assert agent.cancelled
+
+
+PRESS_ESC = ("Close the dialog", "computer.press_key('escape')")
+
+
+def press_keys_then_report(order):
+    """Presses Esc through the authorizer, as the real agent's rail does, and notes when it was let through."""
+
+    async def run(on_event, authorize):
+        title, code = PRESS_ESC
+        assert await authorize(title, code)
+        order.append("allowed")
+        on_event("tool_call", {"name": "computer_use", "arguments": {"title": title, "code": code}})
+        on_event("tool_result", {"name": "computer_use", "result": {}})
+        return "Closed it"
+
+    return run
+
+
+async def test_a_step_that_presses_keys_waits_until_the_app_has_let_go_of_esc():
+    order = []
+    overlay = Overlay(Scripted(press_keys_then_report(order)))
+    await overlay.start()
+    await overlay.until("keys")
+    assert overlay.of("keys") == [event("keys", active=True)]
+    await asyncio.sleep(0.02)
+    assert order == [], "the step ran before the app said Esc was free"
+    await overlay.send("keys_ready", task="t1")
+    await overlay.until("done")
+    assert order == ["allowed"]
+    assert overlay.of("keys") == [event("keys", active=True), event("keys", active=False)]
+
+
+async def test_a_step_that_presses_keys_goes_ahead_when_the_app_never_answers():
+    order = []
+    overlay = Overlay(Scripted(press_keys_then_report(order)), keys_timeout=0.01)
+    await overlay.start()
+    await overlay.until("done")
+    assert order == ["allowed"]
+
+
+async def test_esc_is_handed_back_before_the_run_ends():
+    async def run(on_event, authorize):
+        assert await authorize(*PRESS_ESC)
+        return "Pressed and finished without a result event"
+
+    overlay = Overlay(Scripted(run), keys_timeout=0.01)
+    await overlay.start()
+    await overlay.until("done")
+    kinds = [e.type for e in overlay.events]
+    assert kinds.index("done") > max(i for i, k in enumerate(kinds) if k == "keys")
+    assert overlay.of("keys")[-1] == event("keys", active=False)
+
+
+async def test_a_step_that_only_clicks_does_not_touch_esc():
+    overlay = Overlay(FakeAgent([CLICK]))
+    await overlay.start()
+    await overlay.until("done")
+    assert not overlay.of("keys")
+
+
+async def test_keys_ready_for_another_task_is_ignored():
+    order = []
+    overlay = Overlay(Scripted(press_keys_then_report(order)))
+    await overlay.start()
+    await overlay.until("keys")
+    await overlay.send("keys_ready", task="old")
+    await asyncio.sleep(0.02)
+    assert order == []
+    await overlay.send("keys_ready", task="t1")
+    await overlay.until("done")
+
+
+async def test_confirm_all_asks_before_an_ordinary_click():
+    overlay = Overlay(FakeAgent([CLICK]), confirm_all=True)
+    await overlay.start()
+    await overlay.until("confirm")
+
+
+async def test_a_follow_up_the_bridge_has_no_memory_of_is_told_what_came_before():
+    agent = Scripted(plays(READ))
+    overlay = Overlay(agent)
+    await overlay.send(
+        "follow_up", task="t9", text="Now email it",
+        previous_request="Export this report", previous_summary="Saved Q3-revenue.pdf to Desktop",
+    )
+    await overlay.until("done")
+    (query, _), = agent.conversations
+    assert query.endswith("\n\nNow email it")
+    assert 'Earlier in this task you were asked: "Export this report"' in query
+    assert 'It ended with: "Saved Q3-revenue.pdf to Desktop"' in query
+
+
+async def test_a_follow_up_in_a_known_conversation_is_not_told_again():
+    agent = Scripted(plays(READ), plays(READ))
+    overlay = Overlay(agent)
+    await overlay.start()
+    await overlay.until("done")
+    await overlay.send(
+        "follow_up", task="t1", text="Now email it",
+        previous_request="Export this report", previous_summary="Finished all 1 steps",
+    )
+    await overlay.until("done", 2)
+    assert agent.conversations[1][0] == acting("Now email it")
+
+
+class Hands:
+    """Says whether you are using the mouse or keyboard, as the test sets it."""
+
+    def __init__(self, active=False):
+        self.active = active
+        self.starts = 0
+
+    def started(self):
+        self.starts += 1
+
+    def acting(self):
+        pass
+
+    def acted(self):
+        pass
+
+    def user_active(self):
+        return self.active
+
+
+async def test_using_the_mouse_pauses_before_a_click_and_resume_carries_on():
+    hands = Hands(active=True)
+    overlay = Overlay(FakeAgent([CLICK]), confirm=False, hands_off=hands)
+    await overlay.start()
+    held = await overlay.until("paused")
+    paused = overlay.of("paused")[0]
+    assert paused == event("paused", reason="Paused: you used the mouse or keyboard", resumable=True)
+    assert overlay.of("step") == []
+    hands.active = False
+    await overlay.send("resume", task="t1")
+    await overlay.until("done")
+    assert overlay.of("resumed") == [event("resumed")]
+    assert len(overlay.of("step")) == 1
+
+
+async def test_resume_starts_a_new_grace_period():
+    hands = Hands(active=True)
+    overlay = Overlay(FakeAgent([CLICK]), confirm=False, hands_off=hands)
+    await overlay.start()
+    await overlay.until("paused")
+    starts = hands.starts
+    await overlay.send("resume", task="t1")
+    assert hands.starts == starts + 1
+
+
+async def test_looking_at_the_screen_never_pauses():
+    overlay = Overlay(FakeAgent([READ]), confirm=False, hands_off=Hands(active=True))
+    await overlay.start()
+    await overlay.until("done")
+    assert overlay.of("paused") == []
+
+
+async def test_a_dry_run_never_pauses_since_it_clicks_nothing():
+    overlay = Overlay(FakeAgent([CLICK]), confirm=False, hands_off=Hands(active=True))
+    await overlay.start(mode="dry")
+    await overlay.until("done")
+    assert overlay.of("paused") == []
+
+
+async def test_moving_the_mouse_while_the_agent_thinks_pauses_at_once():
+    hands = Hands()
+    overlay = Overlay(FakeAgent([READ, CLICK], step_delay=0.1), confirm=False, hands_off=hands)
+    await overlay.start()
+    await overlay.until("step")
+    hands.active = True
+    await overlay.until("paused")
+    assert len(overlay.of("step")) == 1
+    hands.active = False
+    await overlay.send("resume", task="t1")
+    await overlay.until("done")
+    assert len(overlay.of("step")) == 2
+
+
+async def test_one_move_pauses_once():
+    hands = Hands()
+    overlay = Overlay(FakeAgent([READ, CLICK], step_delay=0.05), confirm=False, hands_off=hands)
+    await overlay.start()
+    await overlay.until("step")
+    hands.active = True
+    await overlay.until("paused")
+    await overlay.quiet()
+    assert len(overlay.of("paused")) == 1
+
+
+async def test_nothing_is_watched_in_a_dry_run():
+    hands = Hands()
+    overlay = Overlay(FakeAgent([READ, READ], step_delay=0.05), confirm=False, hands_off=hands)
+    await overlay.start(mode="dry")
+    await overlay.until("step")
+    hands.active = True
+    await overlay.until("done")
+    assert overlay.of("paused") == []
+
+
+async def test_nothing_is_watched_once_the_task_is_over():
+    hands = Hands()
+    overlay = Overlay(FakeAgent([READ]), confirm=False, hands_off=hands)
+    await overlay.start()
+    await overlay.until("done")
+    hands.active = True
+    await overlay.quiet()
+    assert overlay.of("paused") == []
+
+
+async def test_answering_a_question_in_the_bar_does_not_count_as_moving():
+    hands = Hands()
+    overlay = Overlay(FakeAgent([("Sending the reply", "app.element(3).click()")]), hands_off=hands)
+    await overlay.start()
+    await overlay.until("confirm")
+    starts = hands.starts
+    await overlay.send("answer", task="t1", id=overlay.of("confirm")[0].fields["id"], allow=True)
+    assert hands.starts == starts + 1
+
+
+async def test_guide_mode_circles_the_spot_to_click():
+    from openskydive_bridge.run import Run
+
+    seen = []
+    run = Run("t1", seen.append, screen=(2560, 1440))
+    from tests.test_pointer import screenshot
+
+    run.heard("tool_call", {"name": "computer_use", "arguments": {"code": "computer.read(view='image')", "title": "Look"}})
+    run.heard("tool_result", {"name": "computer_use", "result": screenshot(2046, 1153)})
+    run.guided("Click the Chrome icon in the Dock", "computer.click(at=computer.point((913, 1079)))")
+    guide = [e for e in seen if e.type == "guide"][-1].fields
+    assert guide["shape"] == "circle" and guide["title"] == "Click the Chrome icon in the Dock"
+    assert (guide["x"] + guide["w"] / 2, guide["y"] + guide["h"] / 2) == (1179, 1394)
+
+
+def _guide_run():
+    from openskydive_bridge.run import Run
+    from tests.test_pointer import desktop_capture
+
+    seen = []
+    run = Run("t1", seen.append, screen=(2560, 1440))
+    run.heard("tool_call", {"name": "computer_use", "arguments": {"code": "obs = computer.read()", "title": "Look"}})
+    run.heard("tool_result", {"name": "computer_use", "result": desktop_capture(1280 + 64, 720 + 38)})
+    return run, lambda: [e.fields for e in seen if e.type == "guide"]
+
+
+def test_a_spot_the_agent_only_previews_is_circled_as_a_guide_step():
+    run, guides = _guide_run()
+    run.pointed("Click the Chrome icon in the Dock", "p = computer.point((640, 700))\np.preview()")
+    (guide,) = guides()
+    assert guide["shape"] == "circle" and guide["title"] == "Click the Chrome icon in the Dock"
+    assert (guide["x"] + guide["w"] / 2, guide["y"] + guide["h"] / 2) == (1280, 1400)
+
+
+def test_a_call_that_names_no_spot_is_not_a_guide_step():
+    run, guides = _guide_run()
+    run.pointed("Read the window", "computer.read()")
+    assert guides() == []
+
+
+def test_the_same_spot_previewed_then_clicked_is_shown_once():
+    run, guides = _guide_run()
+    run.pointed("Click Chrome", "p = computer.point((640, 700))\np.preview()")
+    run.pointed("Click Chrome", "p = computer.point((640, 700))\np.preview()")
+    run.guided("Click Chrome", "computer.click(at=computer.point((640, 700)))")
+    assert len(guides()) == 1
+
+
+@pytest.mark.parametrize("mode, shown", [("guide", ["Click Chrome in the Dock"]), ("act", []), ("dry", [])])
+async def test_only_guide_mode_offers_an_allowed_call_as_a_spot_to_circle(mode, shown):
+    from openskydive_bridge import session as session_module
+
+    offered = []
+    real = session_module.Run.pointed
+    session_module.Run.pointed = lambda run, title, code: offered.append(title)
+    try:
+        overlay = Overlay(FakeAgent([("Click Chrome in the Dock", "p = computer.point((10, 10))\np.preview()")]), confirm=False)
+        await overlay.start(mode=mode)
+        await overlay.until("done")
+    finally:
+        session_module.Run.pointed = real
+    assert offered == shown

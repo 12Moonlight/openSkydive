@@ -1,0 +1,268 @@
+import type { AgentEvent, Mode } from "./protocol";
+
+export type Phase =
+  | "idle"
+  | "prompt"
+  | "thinking"
+  | "working"
+  | "guiding"
+  | "paused"
+  | "confirm"
+  | "undone"
+  | "done"
+  | "failed";
+
+export interface StepRecord {
+  n: number;
+  title: string;
+  dry: boolean;
+}
+
+export interface GuideMark {
+  n: number;
+  total: number;
+  title: string;
+  shape: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  label: string;
+}
+
+/** The pill is one steady line; the panel shows the whole task and takes a follow-up. */
+export type View = "pill" | "panel";
+
+/** An earlier request in the same conversation, and how it ended. */
+export interface Turn {
+  request: string;
+  summary: string;
+}
+
+export interface ConfirmRequest {
+  id: string;
+  question: string;
+  allow: string;
+}
+
+export interface OverlayState {
+  phase: Phase;
+  mode: Mode;
+  micOn: boolean;
+  /** The task whose events are accepted. `null` means none is live. */
+  task: string | null;
+  /** What the person asked for. */
+  request: string;
+  /** True when the request continues the previous task's conversation. */
+  followUp: boolean;
+  /** What is in the input: typed, or heard so far. */
+  draft: string;
+  step: StepRecord | null;
+  steps: StepRecord[];
+  /** The pointer shown now; `guides` holds the whole sequence. */
+  guide: GuideMark | null;
+  guides: GuideMark[];
+  guideIndex: number;
+  confirm: ConfirmRequest | null;
+  /** The one line the pill shows for paused, undone, done and failed. */
+  message: string;
+  detail: string;
+  startedAt: number | null;
+  elapsedMs: number;
+  /** Which of the two views is on screen while a task is shown. */
+  view: View;
+  /** The view a task goes to once it is sent, chosen in settings. */
+  defaultView: View;
+  /** True while the bar holds the keyboard: the prompt, or a panel opened by the person. */
+  focused: boolean;
+  /** Earlier requests in this conversation, oldest first. */
+  turns: Turn[];
+  /** False while the agent itself waits for the desktop to go idle: only it can end that pause. */
+  resumable: boolean;
+  /** Where to return to when a pause ends. */
+  resumeTo: Phase;
+}
+
+export type UiAction =
+  | { type: "ui/open" }
+  | { type: "ui/close" }
+  | { type: "ui/submit"; task: string; text: string; at: number }
+  | { type: "ui/stop" }
+  | { type: "ui/dismiss" }
+  | { type: "ui/toggleMic" }
+  | { type: "ui/setMode"; mode: Mode }
+  | { type: "ui/answer"; allow: boolean }
+  | { type: "ui/guideNext" }
+  | { type: "ui/setDefaultView"; view: View }
+  | { type: "ui/tick"; at: number };
+
+export type OverlayInput = AgentEvent | UiAction;
+
+const RUNNING: readonly Phase[] = ["thinking", "working", "guiding", "paused", "confirm", "undone"];
+
+export const isRunning = (phase: Phase): boolean => RUNNING.includes(phase);
+
+export type Preferences = Partial<Pick<OverlayState, "micOn" | "mode" | "defaultView">>;
+
+export function initialState(preferences: Preferences = {}): OverlayState {
+  const defaultView = preferences.defaultView ?? "pill";
+  return {
+    phase: "idle",
+    mode: "act",
+    micOn: true,
+    task: null,
+    request: "",
+    followUp: false,
+    draft: "",
+    step: null,
+    steps: [],
+    guide: null,
+    guides: [],
+    guideIndex: 0,
+    confirm: null,
+    message: "",
+    detail: "",
+    startedAt: null,
+    elapsedMs: 0,
+    resumeTo: "thinking",
+    resumable: true,
+    ...preferences,
+    view: defaultView,
+    defaultView,
+    focused: false,
+    turns: [],
+  };
+}
+
+/** Keeps the settings a person chose; forgets everything about the task. */
+const toIdle = (state: OverlayState): OverlayState =>
+  initialState({ mode: state.mode, micOn: state.micOn, defaultView: state.defaultView });
+
+/** Where a request can be typed: the prompt, or under the answer of a finished task. */
+const TAKES_REQUEST: readonly Phase[] = ["prompt", "done", "failed"];
+
+function submit(state: OverlayState, action: Extract<UiAction, { type: "ui/submit" }>): OverlayState {
+  const text = action.text.trim();
+  if (!TAKES_REQUEST.includes(state.phase) || text === "") return state;
+  const followUp = state.task !== null;
+  const turns = followUp ? [...state.turns, { request: state.request, summary: state.message }] : [];
+  return {
+    ...toIdle(state),
+    phase: "thinking",
+    task: state.task ?? action.task,
+    request: text,
+    followUp,
+    turns,
+    startedAt: action.at,
+  };
+}
+
+/** True once no more pointers can come: the known total is shown, or the agent has finished. */
+export function guideComplete(state: OverlayState): boolean {
+  const total = state.guide?.total ?? 0;
+  if (total > 0) return state.guides.length >= total;
+  return state.message !== "";
+}
+
+function nextGuide(state: OverlayState): OverlayState {
+  if (state.phase !== "guiding") return state;
+  const guideIndex = state.guideIndex + 1;
+  const guide = state.guides[guideIndex];
+  if (guide !== undefined) return { ...state, guideIndex, guide };
+  if (!guideComplete(state)) return state;
+  return { ...state, phase: "done", guide: null, guides: [], guideIndex: 0, message: state.message || "Guide finished" };
+}
+
+function addGuide(state: OverlayState, mark: GuideMark): OverlayState {
+  const guides = [...state.guides, mark];
+  return { ...state, phase: "guiding", guides, guide: guides[state.guideIndex] ?? mark };
+}
+
+function finish(state: OverlayState, summary: string): OverlayState {
+  if (state.phase === "guiding") return { ...state, message: summary };
+  return { ...state, phase: "done", message: summary, detail: "", guide: null, confirm: null };
+}
+
+function reduceUi(state: OverlayState, action: UiAction): OverlayState {
+  switch (action.type) {
+    case "ui/open":
+      if (state.phase === "idle") return { ...state, phase: "prompt", draft: "", view: "panel", focused: true };
+      return { ...state, view: "panel", focused: true };
+    case "ui/close":
+      if (state.phase === "prompt") return toIdle(state);
+      if (state.phase === "idle" || (state.view === "pill" && !state.focused)) return state;
+      return { ...state, view: "pill", focused: false };
+    case "ui/setDefaultView":
+      return { ...state, defaultView: action.view };
+    case "ui/submit":
+      return submit(state, action);
+    case "ui/stop":
+    case "ui/dismiss":
+      return toIdle(state);
+    case "ui/toggleMic":
+      return { ...state, micOn: !state.micOn };
+    case "ui/setMode":
+      return isRunning(state.phase) ? state : { ...state, mode: action.mode };
+    case "ui/answer":
+      return state.phase === "confirm" ? { ...state, phase: "thinking", confirm: null } : state;
+    case "ui/guideNext":
+      return nextGuide(state);
+    case "ui/tick":
+      return isRunning(state.phase) && state.startedAt !== null
+        ? { ...state, elapsedMs: Math.max(0, action.at - state.startedAt) }
+        : state;
+  }
+}
+
+function reduceHeard(state: OverlayState, event: Extract<AgentEvent, { type: "heard" }>): OverlayState {
+  return state.phase === "prompt" && state.micOn ? { ...state, draft: event.text } : state;
+}
+
+function reduceTaskEvent(state: OverlayState, event: Exclude<AgentEvent, { type: "heard" }>): OverlayState {
+  if (event.task !== state.task || !isRunning(state.phase)) return state;
+  switch (event.type) {
+    // Once a guide is on screen it stays there while the agent goes on looking and thinking.
+    case "thinking":
+      return state.phase === "guiding" ? state : { ...state, phase: "thinking" };
+    case "step": {
+      const step = { n: event.n, title: event.title, dry: event.dry };
+      const phase = state.phase === "guiding" ? "guiding" : "working";
+      return { ...state, phase, step, steps: [...state.steps, step] };
+    }
+    case "guide": {
+      const { type: _type, task: _task, ...mark } = event;
+      return addGuide(state, mark);
+    }
+    case "confirm":
+      return { ...state, phase: "confirm", confirm: { id: event.id, question: event.question, allow: event.allow } };
+    case "paused":
+      return {
+        ...state,
+        phase: "paused",
+        message: event.reason,
+        resumable: event.resumable,
+        resumeTo: state.phase === "paused" ? state.resumeTo : state.phase,
+      };
+    case "resumed":
+      return state.phase === "paused" ? { ...state, phase: state.resumeTo, message: "" } : state;
+    case "keys":
+      return state;
+    case "undone":
+      return { ...state, phase: "undone", message: event.summary };
+    case "done":
+      return finish(state, event.summary);
+    case "failed":
+      return { ...state, phase: "failed", message: event.reason, detail: event.detail, guide: null, confirm: null };
+    case "stopped":
+      return toIdle(state);
+  }
+}
+
+const isUiAction = (input: OverlayInput): input is UiAction => input.type.startsWith("ui/");
+
+/** The whole behaviour of the overlay: what it shows after each thing that happens. */
+export function reduce(state: OverlayState, input: OverlayInput): OverlayState {
+  if (isUiAction(input)) return reduceUi(state, input);
+  if (input.type === "heard") return reduceHeard(state, input);
+  return reduceTaskEvent(state, input);
+}

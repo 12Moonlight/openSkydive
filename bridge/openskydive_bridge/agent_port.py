@@ -1,0 +1,28 @@
+"""The one thing a session knows about an agent."""
+
+from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
+
+OnEvent = Callable[[str, dict[str, Any]], None]
+Authorize = Callable[[str, str], Awaitable[bool]]
+
+
+@runtime_checkable
+class AgentPort(Protocol):
+    """An agent that works on the desktop one tool call at a time.
+
+    Cancelling the asyncio task that awaits ``run`` stops the agent.
+    """
+
+    async def run(self, query: str, conversation_id: str, on_event: OnEvent, authorize: Authorize) -> str:
+        """Work until done and return the final answer.
+
+        ``on_event(kind, data)`` reports progress: ``tool_call`` with
+        ``{"name", "arguments": {"code", "title"}}``, ``tool_result``,
+        ``tool_error``, ``desktop_paused`` and so on. ``authorize(title, code)``
+        is awaited before each tool call runs; False means the call is refused.
+        """
+        ...
+
+    async def close(self) -> None:
+        """Let go of whatever the agent holds; called once when the bridge ends."""
+        ...

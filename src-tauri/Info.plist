@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>openSkydive listens while the bar is open so you can say what to do.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>openSkydive turns what you say into a task.</string>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>

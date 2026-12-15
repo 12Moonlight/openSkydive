@@ -1,0 +1,51 @@
+"""The computer-use helper behind the Desktop port, for tasks another agent drives.
+
+Nothing here can run without the computer-use library, so it is kept to wiring.
+"""
+
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Mapping
+
+from .openjiuwen_shapes import AgentFailed
+from .real_agent import GATED_TOOL, NOT_INSTALLED
+
+
+class ComputerUseDesktop:
+    """Starts the helper on first use and keeps it for the life of the bridge.
+
+    # ponytail: its own helper process beside RealAgent's; share one if both run in a session and memory matters.
+    """
+
+    def __init__(self) -> None:
+        self._connection = None
+        self._turn = None
+
+    @asynccontextmanager
+    async def turn(self) -> AsyncIterator[None]:
+        async with self._connected().activity_turn() as turn:
+            self._turn = turn
+            try:
+                yield
+            finally:
+                self._turn = None
+
+    async def call(self, title: str, code: str) -> Mapping[str, Any]:
+        connection = self._connected()
+        calling = connection.call(GATED_TOOL, {"title": title, "code": code})
+        result = await (self._turn.run(calling) if self._turn is not None else calling)
+        return result.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+    async def close(self) -> None:
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            await connection.close()
+
+    def _connected(self):
+        if self._connection is None:
+            try:
+                from computer_use_agent import AgentConfig
+                from computer_use_agent.connection import McpConnection
+            except ModuleNotFoundError as error:
+                raise AgentFailed(NOT_INSTALLED) from error
+            self._connection = McpConnection(AgentConfig().mcp_config())
+        return self._connection

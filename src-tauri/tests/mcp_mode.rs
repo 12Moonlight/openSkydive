@@ -1,0 +1,66 @@
+//! Runs the built app binary as an MCP client would, with a stand-in Python in a checkout's `.venv`.
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const APP: &str = env!("CARGO_BIN_EXE_openskydive");
+
+fn bridge_with_python(script: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join(".venv").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let python = bin.join("python");
+    std::fs::write(&python, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+fn app(bridge: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(APP);
+    command
+        .args(arguments)
+        .env("OPENSKYDIVE_BRIDGE_DIR", bridge)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    command
+}
+
+#[test]
+fn the_app_becomes_the_mcp_server_on_the_callers_pipes() {
+    let bridge = bridge_with_python(r#"echo "$$ $(pwd -P) $*"; read line; echo "got $line""#);
+    let mut child = app(bridge.path(), &["--mcp", "--tools", "drive"]).spawn().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    writeln!(child.stdin.take().unwrap(), "{{\"jsonrpc\":\"2.0\"}}").unwrap();
+    let mut second = String::new();
+    stdout.read_line(&mut second).unwrap();
+    let folder = bridge.path().canonicalize().unwrap();
+    assert_eq!(
+        first.trim(),
+        format!("{} {} -m openskydive_bridge.mcp_server --tools drive", child.id(), folder.display())
+    );
+    assert_eq!(second.trim(), r#"got {"jsonrpc":"2.0"}"#);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn the_mcp_servers_exit_code_is_the_apps() {
+    let bridge = bridge_with_python("exit 7");
+    let status = app(bridge.path(), &["--mcp"]).status().unwrap();
+    assert_eq!(status.code(), Some(7));
+}
+
+#[test]
+fn an_argument_that_is_not_unicode_ends_with_a_usage_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let bridge = bridge_with_python("exit 0");
+    let status = app(bridge.path(), &["--mcp"])
+        .arg(std::ffi::OsStr::from_bytes(b"--tools=\xff"))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+}

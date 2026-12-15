@@ -1,0 +1,353 @@
+import { describe, expect, it } from "vitest";
+import { initialState, reduce, type OverlayInput, type OverlayState } from "../src/core/overlayState";
+
+const run = (inputs: OverlayInput[], from: OverlayState = initialState()): OverlayState =>
+  inputs.reduce(reduce, from);
+
+const submitted = (mode: "act" | "dry" | "guide" = "act"): OverlayState =>
+  run([
+    { type: "ui/open" },
+    { type: "ui/setMode", mode },
+    { type: "ui/submit", task: "t1", text: "Export this report", at: 1_000 },
+  ]);
+
+describe("opening and closing the bar", () => {
+  it("starts idle with the mic on and Act mode", () => {
+    expect(initialState()).toMatchObject({ phase: "idle", micOn: true, mode: "act", task: null });
+  });
+
+  it("opens the prompt from idle", () => {
+    expect(run([{ type: "ui/open" }]).phase).toBe("prompt");
+  });
+
+  it("closes the prompt back to idle", () => {
+    expect(run([{ type: "ui/open" }, { type: "ui/close" }]).phase).toBe("idle");
+  });
+
+  it("does not close a running task when the bar is toggled", () => {
+    expect(reduce(submitted(), { type: "ui/close" }).phase).toBe("thinking");
+  });
+
+  it("toggles the mic", () => {
+    expect(run([{ type: "ui/toggleMic" }]).micOn).toBe(false);
+  });
+
+  it("shows words as they are heard while the prompt is open", () => {
+    const state = run([{ type: "ui/open" }, { type: "heard", task: "", text: "export this", final: false }]);
+    expect(state.draft).toBe("export this");
+  });
+
+  it("ignores heard words while the mic is off", () => {
+    const state = run([
+      { type: "ui/open" },
+      { type: "ui/toggleMic" },
+      { type: "heard", task: "", text: "export this", final: false },
+    ]);
+    expect(state.draft).toBe("");
+  });
+});
+
+describe("running a task", () => {
+  it("goes to thinking on submit and remembers the task", () => {
+    expect(submitted()).toMatchObject({ phase: "thinking", task: "t1", request: "Export this report", startedAt: 1_000 });
+  });
+
+  it("ignores an empty submission", () => {
+    const state = run([{ type: "ui/open" }, { type: "ui/submit", task: "t1", text: "   ", at: 0 }]);
+    expect(state.phase).toBe("prompt");
+  });
+
+  it("shows each step while working", () => {
+    const state = reduce(submitted(), { type: "step", task: "t1", n: 2, title: "Clicking Export", dry: false });
+    expect(state).toMatchObject({ phase: "working", step: { n: 2, title: "Clicking Export", dry: false } });
+  });
+
+  it("keeps the list of steps in order", () => {
+    const state = run(
+      [
+        { type: "step", task: "t1", n: 1, title: "Reading the window", dry: false },
+        { type: "step", task: "t1", n: 2, title: "Clicking Export", dry: false },
+      ],
+      submitted(),
+    );
+    expect(state.steps.map((s) => s.title)).toEqual(["Reading the window", "Clicking Export"]);
+  });
+
+  it("returns to thinking between steps", () => {
+    const state = run(
+      [
+        { type: "step", task: "t1", n: 1, title: "Clicking Export", dry: false },
+        { type: "thinking", task: "t1" },
+      ],
+      submitted(),
+    );
+    expect(state.phase).toBe("thinking");
+  });
+
+  it("updates elapsed time on a tick while a task runs", () => {
+    expect(reduce(submitted(), { type: "ui/tick", at: 8_000 }).elapsedMs).toBe(7_000);
+  });
+
+  it("does not count time while idle", () => {
+    expect(run([{ type: "ui/tick", at: 8_000 }]).elapsedMs).toBe(0);
+  });
+
+  it("finishes with the summary", () => {
+    const state = reduce(submitted(), { type: "done", task: "t1", summary: "Saved Q3-revenue.pdf to Desktop", steps: 4 });
+    expect(state).toMatchObject({ phase: "done", message: "Saved Q3-revenue.pdf to Desktop" });
+  });
+
+  it("reports a failure with its reason and detail", () => {
+    const state = reduce(submitted(), {
+      type: "failed",
+      task: "t1",
+      reason: "Couldn't find Export in Ledger",
+      detail: "nothing changed",
+    });
+    expect(state).toMatchObject({ phase: "failed", message: "Couldn't find Export in Ledger", detail: "nothing changed" });
+  });
+});
+
+describe("pause, confirm and undo", () => {
+  const working = (): OverlayState =>
+    reduce(submitted(), { type: "step", task: "t1", n: 1, title: "Clicking Export", dry: false });
+
+  it("pauses with the reason", () => {
+    const state = reduce(working(), { type: "paused", task: "t1", reason: "You are using the window the agent needs", resumable: true });
+    expect(state).toMatchObject({ phase: "paused", message: "You are using the window the agent needs" });
+  });
+
+  it("remembers whether the pause can be ended from the bar", () => {
+    const ours = reduce(working(), { type: "paused", task: "t1", reason: "Paused", resumable: true });
+    const agents = reduce(working(), { type: "paused", task: "t1", reason: "Waiting", resumable: false });
+    expect(ours.resumable).toBe(true);
+    expect(agents.resumable).toBe(false);
+  });
+
+  it("resumes to the phase it was in", () => {
+    const state = run(
+      [
+        { type: "paused", task: "t1", reason: "r", resumable: true },
+        { type: "resumed", task: "t1" },
+      ],
+      working(),
+    );
+    expect(state.phase).toBe("working");
+  });
+
+  it("asks before a risky action", () => {
+    const state = reduce(working(), { type: "confirm", task: "t1", id: "c1", question: "Send this reply to Mara?", allow: "Send" });
+    expect(state).toMatchObject({ phase: "confirm", confirm: { id: "c1", question: "Send this reply to Mara?", allow: "Send" } });
+  });
+
+  it("goes back to thinking once the question is answered", () => {
+    const asked = reduce(working(), { type: "confirm", task: "t1", id: "c1", question: "Send?", allow: "Send" });
+    const state = reduce(asked, { type: "ui/answer", allow: true });
+    expect(state).toMatchObject({ phase: "thinking", confirm: null });
+  });
+
+  it("says what was undone", () => {
+    const state = reduce(working(), { type: "undone", task: "t1", summary: "Moved 3 files back to Downloads" });
+    expect(state).toMatchObject({ phase: "undone", message: "Moved 3 files back to Downloads" });
+  });
+});
+
+describe("guide mode", () => {
+  const mark = (n: number, title: string) =>
+    ({ type: "guide", task: "t1", n, total: 2, title, shape: "circle", x: 1088, y: 295, w: 116, h: 56, label: `${n}` }) as const;
+  const guided = (): OverlayState =>
+    run([mark(1, "Click Export, top right"), mark(2, "Then choose PDF")], submitted("guide"));
+
+  it("shows the first pointer and its position in the sequence", () => {
+    expect(guided()).toMatchObject({ phase: "guiding", guide: { n: 1, total: 2, title: "Click Export, top right", x: 1088 } });
+  });
+
+  it("moves to the next pointer when asked", () => {
+    expect(reduce(guided(), { type: "ui/guideNext" }).guide?.title).toBe("Then choose PDF");
+  });
+
+  it("keeps the pointers on screen when the agent has finished explaining", () => {
+    const state = reduce(guided(), { type: "done", task: "t1", summary: "That's how you export", steps: 0 });
+    expect(state).toMatchObject({ phase: "guiding", message: "That's how you export" });
+  });
+
+  it("waits for the next pointer when Next is pressed before it arrives", () => {
+    const first = run([mark(1, "Click Export, top right")], submitted("guide"));
+    expect(reduce(first, { type: "ui/guideNext" })).toMatchObject({ phase: "guiding", guide: { n: 1 } });
+  });
+
+  it("waits while the agent may still add steps of an unknown count", () => {
+    const live = { ...mark(1, "Click Export"), total: 0 };
+    const first = run([live], submitted("guide"));
+    expect(reduce(first, { type: "ui/guideNext" }).phase).toBe("guiding");
+  });
+
+  it("finishes after the last pointer", () => {
+    const state = run([{ type: "ui/guideNext" }, { type: "ui/guideNext" }], guided());
+    expect(state).toMatchObject({ phase: "done", guide: null });
+  });
+
+  it("uses the agent's summary when it finishes", () => {
+    const state = run(
+      [{ type: "done", task: "t1", summary: "That's how you export", steps: 0 }, { type: "ui/guideNext" }, { type: "ui/guideNext" }],
+      guided(),
+    );
+    expect(state.message).toBe("That's how you export");
+  });
+
+  it("says the guide is finished when the agent gave no summary", () => {
+    expect(run([{ type: "ui/guideNext" }, { type: "ui/guideNext" }], guided()).message).toBe("Guide finished");
+  });
+
+  // The real agent keeps looking and thinking after it shows a spot; the spot must stay on screen.
+  it("keeps showing the guide while the agent thinks and looks after it", () => {
+    const state = run(
+      [
+        mark(1, "Click Export, top right"),
+        { type: "thinking", task: "t1" },
+        { type: "step", task: "t1", n: 2, title: "Check the spot", dry: false },
+        { type: "done", task: "t1", summary: "That's how you export", steps: 2 },
+      ],
+      submitted("guide"),
+    );
+    expect(state).toMatchObject({ phase: "guiding", message: "That's how you export", guide: { title: "Click Export, top right" } });
+  });
+
+  it("still follows the agent's steps while a guide is shown", () => {
+    const state = run(
+      [mark(1, "Click Export, top right"), { type: "step", task: "t1", n: 2, title: "Check the spot", dry: false }],
+      submitted("guide"),
+    );
+    expect(state.steps.map((step) => step.title)).toContain("Check the spot");
+  });
+
+  it("can still pause or ask while a guide is shown", () => {
+    const paused = run([mark(1, "Click Export, top right"), { type: "paused", task: "t1", reason: "Paused", resumable: true }], submitted("guide"));
+    expect(paused.phase).toBe("paused");
+    expect(reduce(paused, { type: "resumed", task: "t1" }).phase).toBe("guiding");
+  });
+});
+
+describe("stopping", () => {
+  it("returns to idle and forgets the task", () => {
+    expect(reduce(submitted(), { type: "ui/stop" })).toMatchObject({ phase: "idle", task: null });
+  });
+
+  it("ignores late events from a stopped task", () => {
+    const stopped = reduce(submitted(), { type: "ui/stop" });
+    const state = reduce(stopped, { type: "step", task: "t1", n: 3, title: "Saving", dry: false });
+    expect(state.phase).toBe("idle");
+  });
+
+  it("ignores events from a different task", () => {
+    const state = reduce(submitted(), { type: "done", task: "old", summary: "stale", steps: 1 });
+    expect(state.phase).toBe("thinking");
+  });
+
+  it("treats a stopped event from the agent as idle", () => {
+    expect(reduce(submitted(), { type: "stopped", task: "t1" }).phase).toBe("idle");
+  });
+
+  it("dismisses a finished task back to idle", () => {
+    const done = reduce(submitted(), { type: "done", task: "t1", summary: "ok", steps: 1 });
+    expect(reduce(done, { type: "ui/dismiss" })).toMatchObject({ phase: "idle", task: null });
+  });
+});
+
+describe("following up", () => {
+  it("keeps the same task when a follow-up is sent after done", () => {
+    const done = reduce(submitted(), { type: "done", task: "t1", summary: "ok", steps: 1 });
+    const state = run(
+      [{ type: "ui/open" }, { type: "ui/submit", task: "t2", text: "Now email it", at: 9_000 }],
+      done,
+    );
+    expect(state).toMatchObject({ phase: "thinking", task: "t1", request: "Now email it", followUp: true });
+  });
+
+  it("starts a fresh task after a dismissal", () => {
+    const done = reduce(submitted(), { type: "done", task: "t1", summary: "ok", steps: 1 });
+    const state = run(
+      [{ type: "ui/dismiss" }, { type: "ui/open" }, { type: "ui/submit", task: "t2", text: "Sort it", at: 9_000 }],
+      done,
+    );
+    expect(state).toMatchObject({ task: "t2", followUp: false });
+  });
+});
+
+describe("modes", () => {
+  it("changes mode while the prompt is open", () => {
+    expect(run([{ type: "ui/open" }, { type: "ui/setMode", mode: "dry" }]).mode).toBe("dry");
+  });
+
+  it("does not change mode while a task runs", () => {
+    expect(reduce(submitted("act"), { type: "ui/setMode", mode: "guide" }).mode).toBe("act");
+  });
+});
+
+describe("two views: the pill and the panel", () => {
+  const done = (): OverlayState => reduce(submitted(), { type: "done", task: "t1", summary: "Saved it", steps: 1 });
+
+  it("opens the prompt in the panel, holding the keyboard", () => {
+    expect(run([{ type: "ui/open" }])).toMatchObject({ phase: "prompt", view: "panel", focused: true });
+  });
+
+  it("goes back to the pill once a task is sent, and lets go of the keyboard", () => {
+    expect(submitted()).toMatchObject({ view: "pill", focused: false });
+  });
+
+  it("goes to the panel instead when that is the chosen view", () => {
+    const state = run([{ type: "ui/open" }, { type: "ui/submit", task: "t1", text: "x", at: 0 }], initialState({ defaultView: "panel" }));
+    expect(state).toMatchObject({ view: "panel", focused: false });
+  });
+
+  it("expands a running task into the panel and takes the keyboard when opened", () => {
+    expect(reduce(submitted(), { type: "ui/open" })).toMatchObject({ phase: "thinking", view: "panel", focused: true });
+  });
+
+
+  it("collapses the panel back to the pill on close, keeping the task", () => {
+    const panel = reduce(submitted(), { type: "ui/open" });
+    expect(reduce(panel, { type: "ui/close" })).toMatchObject({ phase: "thinking", task: "t1", view: "pill", focused: false });
+  });
+
+  it("keeps the answer on screen when a finished task is opened to follow up", () => {
+    expect(reduce(done(), { type: "ui/open" })).toMatchObject({ phase: "done", message: "Saved it", view: "panel", focused: true });
+  });
+
+  it("takes a follow-up typed under the answer", () => {
+    const state = run([{ type: "ui/open" }, { type: "ui/submit", task: "t2", text: "Now email it", at: 9_000 }], done());
+    expect(state).toMatchObject({ phase: "thinking", task: "t1", request: "Now email it", followUp: true });
+  });
+
+  it("keeps the earlier turns of the conversation", () => {
+    const state = run([{ type: "ui/open" }, { type: "ui/submit", task: "t2", text: "Now email it", at: 9_000 }], done());
+    expect(state.turns).toEqual([{ request: "Export this report", summary: "Saved it" }]);
+  });
+
+  it("takes a follow-up after a failure too", () => {
+    const failed = reduce(submitted(), { type: "failed", task: "t1", reason: "No Export button", detail: "" });
+    const state = run([{ type: "ui/open" }, { type: "ui/submit", task: "t2", text: "Use the File menu", at: 1 }], failed);
+    expect(state).toMatchObject({ phase: "thinking", task: "t1", followUp: true });
+  });
+
+  it("does not take a new request while a task runs", () => {
+    const panel = reduce(submitted(), { type: "ui/open" });
+    expect(reduce(panel, { type: "ui/submit", task: "t2", text: "Something else", at: 1 })).toBe(panel);
+  });
+
+  it("forgets the turns when a fresh task starts", () => {
+    const followed = run([{ type: "ui/open" }, { type: "ui/submit", task: "t2", text: "Now email it", at: 9_000 }], done());
+    const fresh = run([{ type: "ui/dismiss" }, { type: "ui/open" }, { type: "ui/submit", task: "t3", text: "Sort it", at: 1 }], followed);
+    expect(fresh.turns).toEqual([]);
+  });
+
+  it("changes the chosen view from settings", () => {
+    expect(reduce(initialState(), { type: "ui/setDefaultView", view: "panel" }).defaultView).toBe("panel");
+  });
+});
+
+describe("preferences from settings", () => {
+  it("can start with the mic off", () => {
+    expect(initialState({ micOn: false }).micOn).toBe(false);
+  });
+});

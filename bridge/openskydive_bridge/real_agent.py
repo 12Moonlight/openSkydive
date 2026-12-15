@@ -1,0 +1,108 @@
+"""The openJiuwen computer-use agent behind the AgentPort.
+
+Nothing here can run without the computer-use library, so it is kept to
+wiring: every decision lives in a module that is tested without it.
+"""
+
+from typing import Any, Mapping
+
+from .agent_port import Authorize, OnEvent
+from .model_config import ModelSettings, from_env
+from .openjiuwen_shapes import AgentFailed, answer_text, call_arguments
+
+GATED_TOOL = "computer_use"
+KEYLESS = "not-needed"
+NOT_INSTALLED = "The computer-use agent is not installed"
+REFUSED = "This step was not run on purpose. It was shown to the user. Continue with the next step, or finish if done."
+
+
+def _ignore(kind: str, data: dict[str, Any]) -> None:
+    """No run is listening."""
+
+
+async def _refuse(title: str, code: str) -> bool:
+    """No run is in charge, so nothing may be done."""
+    return False
+
+
+class RealAgent:
+    """Builds the agent on first use and keeps it for the life of the bridge."""
+
+    def __init__(self, env: Mapping[str, str]):
+        self._env = env
+        self._agent = None
+        self._on_event: OnEvent = _ignore
+        self._authorize: Authorize = _refuse
+
+    async def run(self, query: str, conversation_id: str, on_event: OnEvent, authorize: Authorize) -> str:
+        agent = self._agent or self._build()
+        self._on_event, self._authorize = on_event, authorize
+        try:
+            result = await agent.invoke({"query": query, "conversation_id": conversation_id})
+        finally:
+            self._on_event, self._authorize = _ignore, _refuse
+        return answer_text(result)
+
+    def _config(self):
+        from computer_use_agent import AgentConfig, RoutingConfig
+
+        # Routing is off so that computer_use is the only tool that can act,
+        # which makes it the only tool the authorize rail has to guard.
+        # The agent's own wait for an idle desktop stays off: typing the task counts as input
+        # to it, and nothing outside can end that wait. openSkydive pauses instead (hands_off.py).
+        return AgentConfig(pause_on_user_input=False, routing=RoutingConfig(enabled=False))
+
+    async def close(self) -> None:
+        agent, self._agent = self._agent, None
+        if agent is not None:
+            await agent.close()
+
+    def _build(self):
+        settings = from_env(self._env)
+        try:
+            from computer_use_agent import create_agent
+        except ModuleNotFoundError as error:
+            raise AgentFailed(NOT_INSTALLED) from error
+        self._agent = create_agent(
+            self._model(settings),
+            config=self._config(),
+            on_event=lambda kind, data: self._on_event(kind, data),
+            rails=[_authorize_rail(lambda title, code: self._authorize(title, code))],
+        )
+        return self._agent
+
+    def _model(self, settings: ModelSettings):
+        from computer_use_agent.resilience import install_stream_retry
+        from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
+
+        key = self._env[settings.api_key_env] if settings.api_key_env else KEYLESS
+        model = Model(
+            model_client_config=ModelClientConfig(
+                client_provider=settings.client_provider, api_base=settings.api_base, api_key=key
+            ),
+            model_config=ModelRequestConfig(model=settings.model, max_tokens=settings.max_tokens),
+        )
+        install_stream_retry(model)
+        return model
+
+
+def _authorize_rail(authorize: Authorize):
+    """A rail that asks before each computer_use call and skips a refused one."""
+    from openjiuwen.core.foundation.llm import ToolMessage
+    from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
+
+    class AuthorizeRail(AgentRail):
+        async def before_tool_call(self, ctx):
+            inputs = ctx.inputs
+            if not isinstance(inputs, ToolCallInputs) or inputs.tool_name != GATED_TOOL:
+                return
+            if await authorize(*call_arguments(inputs.tool_args)):
+                return
+            # The shared rail contract for rejecting a call: the tool body is
+            # skipped and the model is given this result in its place.
+            call_id = str(getattr(inputs.tool_call, "id", "") or "")
+            ctx.extra["_skip_tool"] = True
+            inputs.tool_result = {"error": REFUSED}
+            inputs.tool_msg = ToolMessage(content=REFUSED, tool_call_id=call_id)
+
+    return AuthorizeRail()

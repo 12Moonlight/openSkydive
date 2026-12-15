@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>openSkydive demo grid scenes</title>
+<!-- Scripted scenes for the README demo GIFs. record.py films each tile with ?solo=tN&record.
+     ?solo=tN shows one tile at 1280x800; ?freeze=N stops it after frame N, with animations off. -->
+<!-- ponytail: the pill CSS is copied from src/styles/glass.css; render the real view through FakeTransport if they drift. -->
+<style>
+/* ---------- README frame, imitating GitHub's markdown body ---------- */
+body { margin: 0; background: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: #1f2328; }
+.readme { max-width: 1012px; margin: 32px auto; padding: 32px 40px; border: 1px solid #d1d9e0; border-radius: 6px; }
+.readme h2 { font-size: 24px; font-weight: 600; padding-bottom: 8px; border-bottom: 1px solid #d1d9e0; margin: 0 0 16px; }
+.readme p { font-size: 16px; line-height: 1.5; margin: 0 0 16px; }
+.readme a { color: #0969da; }
+table.grid { border-collapse: collapse; width: 100%; }
+table.grid > tbody > tr > th, table.grid > tbody > tr > td { border: 1px solid #d1d9e0; padding: 12px; vertical-align: top; width: 50%; }
+table.grid > tbody > tr > th { font-size: 17px; font-weight: 600; background: #f6f8fa; text-align: left; }
+.cap { font-size: 13px; color: #59636e; margin-top: 8px; line-height: 1.4; }
+body.solo .readme { max-width: none; margin: 0; padding: 0; border: 0; }
+body.solo .readme > :not(.grid), body.solo .cap, body.solo th { display: none; }
+
+/* ---------- the desktop ---------- */
+.tile { position: relative; width: 100%; aspect-ratio: 16 / 10; overflow: hidden; border-radius: 6px; }
+.scene { position: absolute; left: 0; top: 0; width: 1280px; height: 800px; transform-origin: 0 0; overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; color: #1d1d1f; font-size: 13px;
+  background:
+    radial-gradient(ellipse 560px 150px at 10% 95%, rgba(255,255,255,.9), transparent 70%),
+    radial-gradient(ellipse 640px 170px at 88% 98%, rgba(255,236,214,.9), transparent 70%),
+    radial-gradient(ellipse 420px 90px at 72% 22%, rgba(255,255,255,.3), transparent 70%),
+    linear-gradient(180deg, #0b2580 0%, #1d4bcc 45%, #6c93e6 78%, #f1d6b4 100%); }
+.menubar { position: absolute; left: 0; right: 0; top: 0; height: 24px; display: flex; align-items: center; gap: 18px; padding: 0 14px;
+  background: rgba(240,242,248,.55); backdrop-filter: blur(20px); color: #111; font-size: 13px; z-index: 20; }
+.menubar b { font-weight: 700; }
+.menubar .right { margin-left: auto; display: flex; gap: 14px; align-items: center; }
+.ring { position: absolute; inset: 0; pointer-events: none; z-index: 30; transition: box-shadow 300ms ease; }
+.ring[data-ring="blue"] { box-shadow: inset 0 0 0 5px rgba(80,170,255,.95), inset 0 0 70px 14px rgba(80,170,255,.55); animation: glow 2.4s ease-in-out infinite; }
+.ring[data-ring="amber"] { box-shadow: inset 0 0 0 5px rgba(255,176,50,.95), inset 0 0 70px 14px rgba(255,176,50,.55); animation: glow 1.2s ease-in-out infinite; }
+.stamp { position: absolute; right: 14px; bottom: 12px; z-index: 45; font-size: 14px; font-weight: 600; color: #fff; background: rgba(10,15,40,.6); padding: 5px 11px; border-radius: 999px; }
+.cursor { position: absolute; z-index: 35; transition: left 700ms cubic-bezier(.4,0,.2,1), top 700ms cubic-bezier(.4,0,.2,1); filter: drop-shadow(0 2px 2px rgba(0,0,0,.35)); }
+.cursor.click::after { content: ""; position: absolute; left: -11px; top: -11px; width: 26px; height: 26px; border-radius: 50%; border: 3px solid #4da3ff; animation: ping 500ms ease-out forwards; }
+@keyframes ping { from { transform: scale(.4); opacity: 1; } to { transform: scale(1.7); opacity: 0; } }
+
+/* ---------- the pill, copied from src/styles/glass.css, drawn at 1.8x ---------- */
+.glass { background: linear-gradient(180deg, rgba(255,255,255,.2), rgba(255,255,255,.04) 46%, rgba(255,255,255,.09)), rgba(18,20,30,.4);
+  backdrop-filter: blur(36px) saturate(190%) brightness(.72); -webkit-backdrop-filter: blur(36px) saturate(190%) brightness(.72);
+  border: 1px solid rgba(255,255,255,.3); box-shadow: 0 22px 60px rgba(8,10,30,.38), inset 0 1px 0 rgba(255,255,255,.5), inset 0 -1px 0 rgba(255,255,255,.1);
+  color: #fff; box-sizing: border-box; }
+.pill { position: absolute; top: 30px; left: 320px; width: 640px; border-radius: 24px; min-height: 48px; z-index: 40; transform: scale(1.8); transform-origin: 50% 0; }
+.pill-row { display: flex; align-items: center; gap: 10px; height: 46px; padding: 0 8px 0 18px; }
+.dot { width: 9px; height: 9px; border-radius: 50%; flex: none; box-shadow: 0 0 10px currentColor; }
+.dot[data-tone="blue"] { background: #9bd8ff; color: #9bd8ff; animation: breathe 1.6s ease-in-out infinite; }
+.dot[data-tone="amber"] { background: #ffc566; color: #ffc566; }
+.dot[data-tone="green"] { background: #8be6a8; color: #8be6a8; }
+.title { flex: 1; min-width: 0; font-size: 15px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meta { font-size: 12px; color: rgba(255,255,255,.72); white-space: nowrap; margin-right: 4px; font-variant-numeric: tabular-nums; }
+.actions { display: inline-flex; gap: 8px; flex: none; }
+.btn { font-size: 13px; font-weight: 500; color: #fff; height: 32px; padding: 0 13px; border-radius: 16px; border: 1px solid rgba(255,255,255,.22); background: rgba(255,255,255,.12); display: inline-flex; align-items: center; }
+.btn.primary { background: rgba(255,255,255,.92); color: #111827; border-color: transparent; }
+.btn.icon { width: 32px; padding: 0; justify-content: center; font-size: 16px; }
+@keyframes breathe { 50% { opacity: .45; } }
+@keyframes glow { 50% { opacity: .6; } }
+
+/* ---------- macOS windows ---------- */
+.win { position: absolute; display: flex; flex-direction: column; background: #fff; border-radius: 10px; overflow: hidden;
+  box-shadow: 0 0 0 .5px rgba(0,0,0,.35), 0 24px 70px rgba(0,8,40,.5); }
+.tbar { height: 28px; flex: none; display: flex; align-items: center; position: relative; background: linear-gradient(#ebebeb, #dedede); border-bottom: 1px solid #c8c8c8; }
+.wt { position: absolute; left: 0; right: 0; text-align: center; font-size: 13px; font-weight: 600; color: #4d4d4d; pointer-events: none; }
+.lights { display: inline-flex; gap: 8px; padding: 0 12px; z-index: 1; }
+.lights i { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.2); }
+.lights i:nth-child(1) { background: #ff5f57; } .lights i:nth-child(2) { background: #febc2e; } .lights i:nth-child(3) { background: #28c840; }
+.ico { display: inline-block; vertical-align: middle; flex: none; }
+.row { display: flex; align-items: center; }
+.hl { background: #dbeafe !important; box-shadow: inset 0 0 0 2px #3b82f6; }
+.hl-amber { background: #fff1cc !important; box-shadow: inset 0 0 0 2px #f59e0b; }
+.pop { animation: pop 450ms ease-out; }
+@keyframes pop { from { transform: translateY(12px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* Thunderbird */
+.tb-tool { height: 42px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 10px; background: #f0f0f4; border-bottom: 1px solid #d7d7db; }
+.tb-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 4px; font-size: 13px; color: #15141a; }
+.tb-btn.write { background: #0061e0; color: #fff; }
+.tb-search { flex: 1; height: 28px; border-radius: 4px; background: #fff; border: 1px solid #cfcfd8; display: flex; align-items: center; gap: 6px; padding: 0 8px; color: #8f8f9d; margin: 0 8px; }
+.tb-main { flex: 1; display: flex; min-height: 0; }
+.tb-folders { width: 176px; flex: none; background: #f9f9fb; border-right: 1px solid #e0e0e6; padding: 8px 0; }
+.tb-acct { font-size: 12px; font-weight: 700; color: #5b5b66; padding: 4px 14px 8px; }
+.tb-f { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 14px; color: #15141a; }
+.tb-f.on { background: #e0e9fa; font-weight: 600; }
+.tb-f .n { margin-left: auto; font-size: 11px; font-weight: 700; background: #0061e0; color: #fff; border-radius: 8px; padding: 0 6px; }
+.tb-right { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.tb-list { flex: none; border-bottom: 1px solid #d7d7db; }
+.tb-lh, .tb-r { display: grid; grid-template-columns: 22px 18px 1.5fr 1fr 74px; align-items: center; height: 26px; padding: 0 8px; white-space: nowrap; }
+.tb-lh { background: #f0f0f4; font-size: 12px; color: #5b5b66; border-bottom: 1px solid #e0e0e6; }
+.tb-r { border-bottom: 1px solid #f0f0f4; } .tb-r > span { overflow: hidden; text-overflow: ellipsis; }
+.tb-r.unread { font-weight: 700; }
+.tb-r.sel { background: #0061e0; color: #fff; }
+.tb-r.sel .ico path { stroke: #fff; }
+.tb-msg { flex: 1; padding: 14px 18px; overflow: hidden; }
+.tb-subj { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
+.tb-from { display: flex; gap: 10px; align-items: center; margin-bottom: 4px; }
+.tb-meta { color: #5b5b66; font-size: 12px; }
+.tb-body { margin-top: 14px; line-height: 1.5; font-size: 13.5px; }
+.tb-body table { border-collapse: collapse; margin-top: 8px; width: 100%; font-size: 13px; }
+.tb-body td { padding: 5px 4px; border-bottom: 1px solid #ececf0; }
+.tb-body td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.tb-body tr.tot td { font-weight: 700; border-bottom: 0; }
+
+/* Browser */
+.ff-tabs { height: 38px; flex: none; display: flex; align-items: flex-end; gap: 4px; padding: 0 8px 0 0; background: #e3e3e8; }
+.ff-tabs .lights { align-self: center; }
+.ff-tab { height: 30px; margin-bottom: 4px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-radius: 6px; font-size: 12.5px; color: #15141a; width: 210px; }
+.ff-tab.on { background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.18); }
+.ff-tab span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ff-nav { height: 40px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 12px; background: #fff; border-bottom: 1px solid #e0e0e6; }
+.ff-url { flex: 1; height: 30px; border-radius: 6px; background: #f0f0f4; display: flex; align-items: center; gap: 8px; padding: 0 10px; font-size: 13px; color: #15141a; }
+.ff-url em { color: #8f8f9d; font-style: normal; }
+
+/* ExpenseFlow web app */
+.ef { flex: 1; display: flex; flex-direction: column; min-height: 0; background: #f4f6f8; }
+.ef-top { height: 46px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 16px; background: #0f3d3e; color: #fff; }
+.ef-logo { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(135deg, #34d399, #0ea5a4); display: grid; place-items: center; }
+.ef-top b { font-size: 16px; letter-spacing: .01em; }
+.ef-main { flex: 1; display: flex; min-height: 0; }
+.ef-nav { width: 150px; flex: none; background: #fff; border-right: 1px solid #e3e7ec; padding: 12px 8px; }
+.ef-nav div { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border-radius: 6px; color: #3d4a5c; }
+.ef-nav .on { background: #e6f4f1; color: #0f766e; font-weight: 600; }
+.ef-page { flex: 1; padding: 16px 22px; min-width: 0; }
+.ef-crumb { font-size: 12px; color: #6b7785; }
+.ef-h { font-size: 20px; font-weight: 700; margin: 4px 0 14px; color: #13202f; }
+.ef-card { background: #fff; border: 1px solid #e3e7ec; border-radius: 10px; padding: 16px 18px; }
+.ef-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
+.ef-f label { display: block; font-size: 12px; font-weight: 600; color: #4b5867; margin-bottom: 5px; }
+.ef-in { height: 34px; border: 1px solid #cfd6de; border-radius: 6px; background: #fff; display: flex; align-items: center; gap: 6px; padding: 0 10px; font-size: 13.5px; color: #13202f; transition: border-color 200ms, box-shadow 200ms; }
+.ef-in.sel::after { content: ""; margin-left: auto; border: 5px solid transparent; border-top-color: #6b7785; margin-top: 5px; }
+.ef-in.on { border-color: #0ea5a4; box-shadow: 0 0 0 3px rgba(14,165,164,.22); }
+.ef-in .ph { color: #9aa5b1; }
+.ef-drop { grid-column: 1 / 3; height: 52px; border: 1.5px dashed #b8c2cc; border-radius: 8px; display: flex; align-items: center; justify-content: center; gap: 8px; color: #6b7785; background: #fafbfc; transition: all 300ms; }
+.ef-drop.done { border-style: solid; border-color: #0ea5a4; color: #0f3d3e; background: #effaf8; justify-content: flex-start; padding: 0 14px; }
+.ef-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+.ef-b { height: 34px; display: inline-flex; align-items: center; padding: 0 16px; border-radius: 6px; font-weight: 600; border: 1px solid #cfd6de; background: #fff; color: #13202f; }
+.ef-b.p { background: #0f766e; border-color: #0f766e; color: #fff; }
+.ef-b.p.hl-amber { background: #0f766e !important; box-shadow: 0 0 0 4px rgba(245,158,11,.75); }
+.ef-toast { position: absolute; right: 20px; top: 128px; background: #0f3d3e; color: #fff; border-radius: 8px; padding: 10px 14px; display: flex; gap: 8px; align-items: center; font-weight: 600; box-shadow: 0 10px 30px rgba(0,0,0,.25); }
+
+/* Chat */
+.mm { flex: 1; display: flex; min-height: 0; }
+.mm-side { width: 190px; flex: none; background: #1e325c; color: rgba(255,255,255,.72); padding-bottom: 10px; }
+.mm-team { height: 50px; display: flex; align-items: center; gap: 9px; padding: 0 14px; color: #fff; font-weight: 700; font-size: 15px; border-bottom: 1px solid rgba(255,255,255,.12); }
+.mm-team i { width: 28px; height: 28px; border-radius: 7px; background: #fff; color: #1e325c; display: grid; place-items: center; font-style: normal; font-size: 14px; }
+.mm-sec { font-size: 11px; font-weight: 700; letter-spacing: .04em; padding: 14px 16px 4px; color: rgba(255,255,255,.55); }
+.mm-ch { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 16px; }
+.mm-ch.on { background: rgba(255,255,255,.16); color: #fff; font-weight: 600; box-shadow: inset 3px 0 0 #5d89ea; }
+.mm-ch.unread { color: #fff; font-weight: 700; }
+.mm-ch .pr { width: 8px; height: 8px; border-radius: 50%; background: #06d6a0; margin-left: -2px; }
+.mm-main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: #fff; }
+.mm-head { height: 50px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 16px; border-bottom: 1px solid #e6e8ec; }
+.mm-head b { font-size: 15px; }
+.mm-head span { color: #7a8290; font-size: 12px; }
+.mm-feed { flex: 1; padding: 8px 0; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+.mm-m { display: flex; gap: 10px; padding: 7px 16px; }
+.mm-m .who { font-weight: 700; font-size: 13.5px; } .mm-m .t { color: #7a8290; font-size: 11.5px; margin-left: 6px; font-weight: 400; }
+.mm-m p { margin: 2px 0 0; line-height: 1.4; font-size: 13.5px; }
+.mm-new { display: flex; align-items: center; gap: 8px; color: #d24b4e; font-size: 11.5px; font-weight: 700; padding: 4px 16px; }
+.mm-new::before, .mm-new::after { content: ""; flex: 1; height: 1px; background: #d24b4e; }
+.mm-react { display: inline-flex; gap: 4px; align-items: center; margin-top: 4px; padding: 1px 7px; border-radius: 10px; background: #edf2fd; border: 1px solid #c9d7f6; font-size: 12px; color: #2f5bb7; }
+.mm-comp { margin: 0 16px 14px; height: 40px; border: 1px solid #ccd0d6; border-radius: 6px; display: flex; align-items: center; gap: 10px; padding: 0 12px; color: #9097a3; }
+
+/* LibreOffice Calc */
+.lc-tb { height: 34px; flex: none; display: flex; align-items: center; gap: 2px; padding: 0 8px; background: #f2f2f2; border-bottom: 1px solid #dadada; }
+.lc-tb .ico { margin: 0 4px; }
+.lc-sep { width: 1px; height: 20px; background: #cfcfcf; margin: 0 6px; }
+.lc-dd { height: 22px; border: 1px solid #c3c3c3; border-radius: 3px; background: #fff; display: flex; align-items: center; padding: 0 6px; font-size: 12px; gap: 6px; }
+.lc-fx { height: 28px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 8px; background: #fafafa; border-bottom: 1px solid #d4d4d4; font-size: 12.5px; }
+.lc-name { width: 70px; height: 22px; border: 1px solid #c3c3c3; background: #fff; display: flex; align-items: center; padding: 0 6px; }
+.lc-form { flex: 1; height: 22px; border: 1px solid #c3c3c3; background: #fff; display: flex; align-items: center; padding: 0 6px; font-family: "Liberation Sans", Arial, sans-serif; }
+.lc-grid { flex: 1; overflow: hidden; background: #fff; }
+.lc-grid table { border-collapse: collapse; table-layout: fixed; font-family: "Liberation Sans", Arial, sans-serif; font-size: 12.5px; }
+.lc-grid td, .lc-grid th { height: 21px; padding: 0 5px; border: 1px solid #dcdcdc; white-space: nowrap; overflow: hidden; }
+.lc-grid th { background: #ececec; font-weight: 400; color: #333; text-align: center; border-color: #c6c6c6; }
+.lc-grid th.on { background: #d4dcea; color: #1b4f91; font-weight: 600; }
+.lc-grid tr.hdr td { font-weight: 700; background: #dde8cb; }
+.lc-grid td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.lc-grid td.sel { outline: 2px solid #1b5fbd; outline-offset: -2px; }
+.lc-grid td.ok { color: #217346; font-weight: 600; }
+.lc-grid tr.flash td { background: #e7f0fb; }
+.lc-tabs { height: 26px; flex: none; display: flex; align-items: flex-end; gap: 2px; padding: 0 10px; background: #ececec; border-top: 1px solid #cfcfcf; }
+.lc-tab { height: 22px; padding: 0 14px; display: flex; align-items: center; font-size: 12px; color: #444; }
+.lc-tab.on { background: #fff; border: 1px solid #cfcfcf; border-top: 0; font-weight: 600; color: #111; }
+.lc-status { height: 22px; flex: none; display: flex; align-items: center; gap: 22px; padding: 0 10px; background: #f2f2f2; border-top: 1px solid #dadada; font-size: 11.5px; color: #444; }
+
+/* Preview-style PDF viewer */
+.pv-tool { height: 48px; flex: none; display: flex; align-items: center; gap: 14px; padding: 0 12px; background: linear-gradient(#ececec, #e2e2e2); border-bottom: 1px solid #c8c8c8; }
+.pv-title { display: flex; flex-direction: column; line-height: 1.2; }
+.pv-title b { font-size: 13px; color: #333; } .pv-title span { font-size: 11px; color: #777; }
+.pv-tool .grow { flex: 1; }
+.pv-area { flex: 1; background: #cfcfd2; display: flex; justify-content: center; padding: 18px; min-height: 0; }
+.pv-page { background: #fff; box-shadow: 0 2px 10px rgba(0,0,0,.25); width: 100%; position: relative; overflow: hidden; }
+
+/* Invoice */
+.inv { padding: 26px 30px; font-size: 12.5px; color: #222; }
+.inv-top { display: flex; justify-content: space-between; align-items: flex-start; }
+.inv-logo { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 16px; color: #0f2d4f; }
+.inv-logo i { width: 26px; height: 26px; border-radius: 50%; background: conic-gradient(#f59e0b 0 25%, #0f2d4f 0 100%); }
+.inv h1 { font-size: 24px; letter-spacing: .12em; margin: 0; color: #0f2d4f; font-weight: 800; }
+.inv .sm { color: #666; font-size: 11.5px; line-height: 1.5; }
+.inv table { width: 100%; border-collapse: collapse; margin-top: 18px; }
+.inv th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #fff; background: #0f2d4f; padding: 7px 8px; }
+.inv td { padding: 8px; border-bottom: 1px solid #e5e7eb; }
+.inv td.r, .inv th.r { text-align: right; font-variant-numeric: tabular-nums; }
+.inv .tot { display: flex; justify-content: flex-end; gap: 30px; padding: 9px 8px; margin-top: 8px; font-weight: 800; font-size: 14px; border-radius: 4px; }
+
+/* FreeCAD */
+.fc-tb { height: 36px; flex: none; display: flex; align-items: center; gap: 3px; padding: 0 8px; background: #efefef; border-bottom: 1px solid #d0d0d0; }
+.fc-tb .ico { margin: 0 3px; }
+.fc-main { flex: 1; display: flex; min-height: 0; }
+.fc-combo { width: 200px; flex: none; display: flex; flex-direction: column; background: #fff; border-right: 1px solid #c9c9c9; font-size: 12.5px; }
+.fc-ctabs { display: flex; height: 26px; background: #ececec; border-bottom: 1px solid #c9c9c9; }
+.fc-ctabs span { padding: 0 14px; display: flex; align-items: center; color: #555; }
+.fc-ctabs .on { background: #fff; color: #111; border-right: 1px solid #c9c9c9; }
+.fc-tree { padding: 6px 4px; flex: 1; }
+.fc-ti { display: flex; align-items: center; gap: 6px; height: 21px; white-space: nowrap; }
+.fc-ti.sel { background: #3d7fd6; color: #fff; }
+.fc-props { height: 150px; border-top: 1px solid #c9c9c9; font-size: 11.5px; }
+.fc-props div { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid #eee; height: 20px; align-items: center; padding: 0 6px; }
+.fc-props .g { background: #e4e4e4; font-weight: 700; display: block; line-height: 20px; }
+.fc-view { flex: 1; position: relative; background: linear-gradient(180deg, #5b6d8b 0%, #a3b3c9 55%, #e9edf3 100%); }
+.fc-status { height: 22px; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 0 10px; background: #efefef; border-top: 1px solid #d0d0d0; font-size: 11.5px; color: #333; }
+</style>
+</head>
+<body>
+<div class="readme">
+  <h2>What it can do</h2>
+  <p>Each clip is a short slice of a long workflow from <a href="https://osworld-v2.xlang.ai/">OSWorld 2.0</a>, a benchmark of computer-use tasks. These are scripted demos.</p>
+  <table class="grid">
+    <tr><th>File an expense claim from a receipt</th><th>Keep a purchase sheet in sync with chat</th></tr>
+    <tr>
+      <td><div class="tile" id="t1"></div><div class="cap">Finds the order in Thunderbird, fills the claim form, and asks before it submits.<br>Scripted demo · adapted from the OSWorld 2.0 ExpenseFlow workflow</div></td>
+      <td><div class="tile" id="t2"></div><div class="cap">Sarah approves two monitors while the agent works. The agent adds her row before it finishes.<br>Scripted demo · adapted from OSWorld 2.0 Task035</div></td>
+    </tr>
+    <tr><th>Model a bracket from a drawing</th><th>Ask when two sources disagree</th></tr>
+    <tr>
+      <td><div class="tile" id="t3"></div><div class="cap">Reads the dimensions, builds the part in FreeCAD and exports a STEP file.<br>Scripted demo · adapted from the OSWorld 2.0 FreeCAD bracket task</div></td>
+      <td><div class="tile" id="t4"></div><div class="cap">The invoice and the quote give different totals. The screen edge turns amber and the agent waits for your answer.<br>Scripted demo · inspired by the OSWorld 2.0 proactive-interaction category</div></td>
+    </tr>
+  </table>
+</div>
+
+<script>
+// ---------------------------------------------------------------- icons and avatars
+const P = {
+  inbox: 'M22 12h-6l-2 3h-4l-2-3H2 M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z',
+  send: 'M22 2 11 13 M22 2l-7 20-4-9-9-4 20-7z',
+  file: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6',
+  trash: 'M3 6h18 M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2',
+  archive: 'M21 8v13H3V8 M1 3h22v5H1z M10 12h4',
+  pencil: 'M12 20h9 M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z',
+  junk: 'M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86z M12 8v4 M12 16h.01',
+  search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35',
+  download: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3',
+  write: 'M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7 M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4z',
+  menu: 'M3 12h18 M3 6h18 M3 18h18',
+  star: 'M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z',
+  clip: 'M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48',
+  lock: 'M5 11h14v10H5z M8 11V7a4 4 0 0 1 8 0v4',
+  left: 'M15 18l-6-6 6-6', right: 'M9 18l6-6-6-6', reload: 'M23 4v6h-6 M20.49 15a9 9 0 1 1-2.12-9.36L23 10',
+  hash: 'M4 9h16 M4 15h16 M10 3 8 21 M16 3l-2 18',
+  users: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M23 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75',
+  bell: 'M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9 M13.73 21a2 2 0 0 1-3.46 0',
+  home: 'M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  grid: 'M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z',
+  receipt: 'M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1z M8 8h8 M8 12h8',
+  check: 'M9 11l3 3L22 4 M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11',
+  plus: 'M12 5v14 M5 12h14',
+  upload: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12',
+  save: 'M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z M17 21v-8H7v8 M7 3v5h8',
+  folder: 'M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z',
+  print: 'M6 9V2h12v7 M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2 M6 14h12v8H6z',
+  cut: 'M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M20 4 8.12 15.88 M14.47 14.48 20 20 M8.12 8.12 12 12',
+  copy: 'M9 9h13v13H9z M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1',
+  paste: 'M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M8 2h8v4H8z',
+  undo: 'M3 7v6h6 M21 17a9 9 0 0 0-15-6.7L3 13', redo: 'M21 7v6h-6 M3 17a9 9 0 0 1 15-6.7L21 13',
+  sort: 'M11 5h10 M11 9h7 M11 13h4 M3 17l3 3 3-3 M6 18V4',
+  filter: 'M22 3H2l8 9.46V19l4 2v-8.54z',
+  chart: 'M18 20V10 M12 20V4 M6 20v-6',
+  sigma: 'M18 7V4H6l6 8-6 8h12v-3',
+  alignL: 'M17 10H3 M21 6H3 M21 14H3 M17 18H3', alignC: 'M18 10H6 M21 6H3 M21 14H3 M18 18H6',
+  zoomIn: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35 M11 8v6 M8 11h6',
+  zoomOut: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35 M8 11h6',
+  sidebar: 'M3 3h18v18H3z M9 3v18',
+  share: 'M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8 M16 6l-4-4-4 4 M12 2v13',
+  markup: 'M12 19l7-7 3 3-7 7-3-3z M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z M2 2l7.586 7.586',
+  dots: 'M12 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2z M19 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2z M5 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2z',
+  smile: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M8 14s1.5 2 4 2 4-2 4-2 M9 9h.01 M15 9h.01',
+  at: 'M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94',
+  wifi: 'M5 12.55a11 11 0 0 1 14.08 0 M1.42 9a16 16 0 0 1 21.16 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01',
+  battery: 'M1 6h18v12H1z M23 13v-2', down: 'M6 9l6 6 6-6',
+  reply: 'M9 17l-5-5 5-5 M20 18v-2a4 4 0 0 0-4-4H4', fwd: 'M15 17l5-5-5-5 M4 18v-2a4 4 0 0 1 4-4h12',
+  tag: 'M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z M7 7h.01',
+  info: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01',
+  ok: 'M20 6 9 17l-5-5', x: 'M18 6 6 18 M6 6l12 12',
+};
+const ic = (name, size = 16, color = '#3a3a3a', w = 2) =>
+  `<svg class="ico" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"><path d="${P[name]}"/></svg>`;
+
+const PEOPLE = {
+  alex:  { bg: '#c7d2fe', skin: '#f1c7a5', hair: '#2b2118', shirt: '#4f46e5', style: 'short' },
+  john:  { bg: '#bae6fd', skin: '#8d5a3b', hair: '#161616', shirt: '#0369a1', style: 'buzz' },
+  priya: { bg: '#fbcfe8', skin: '#c68a62', hair: '#1b1410', shirt: '#be185d', style: 'long' },
+  mina:  { bg: '#bbf7d0', skin: '#f3d2b6', hair: '#3b2a20', shirt: '#15803d', style: 'bun' },
+  sarah: { bg: '#fde68a', skin: '#e9b48c', hair: '#a0522d', shirt: '#b45309', style: 'long' },
+  sam:   { bg: '#ddd6fe', skin: '#d9a07a', hair: '#4b3621', shirt: '#6d28d9', style: 'short' },
+};
+const FRINGE = 'M12.4 16.6c.5-5.4 3.5-8.6 7.6-8.6s7.1 3.2 7.6 8.6c-2.3-2.8-5-4.2-8.4-4.4-2.6 1.9-4.8 3.1-6.8 4.4z';
+function avatar(id, size, round = true) {
+  const p = PEOPLE[id];
+  const back = p.style === 'long' ? `<path d="M11 18c0-7.4 3.9-11.4 9-11.4s9 4 9 11.4v12.5H11z" fill="${p.hair}"/>`
+    : p.style === 'bun' ? `<circle cx="20" cy="6.6" r="4.2" fill="${p.hair}"/>` : '';
+  const front = p.style === 'short' ? `<path d="M12.3 17.5c-.6-6.6 3-11 7.9-11 5 0 8.4 4 7.6 10.6-1.2-3.4-3.8-5.1-7.7-5.1-3.7 0-6.4 1.9-7.8 5.5z" fill="${p.hair}"/>`
+    : p.style === 'buzz' ? `<path d="M12.6 15.5c.4-5.4 3.4-8.7 7.4-8.7s7 3.3 7.4 8.7c-1.8-2.6-4.4-3.7-7.4-3.7s-5.6 1.1-7.4 3.7z" fill="${p.hair}"/>`
+    : `<path d="${FRINGE}" fill="${p.hair}"/>`;
+  return `<svg class="ico" width="${size}" height="${size}" viewBox="0 0 40 40" style="border-radius:${round ? '50%' : '7px'}">
+    <rect width="40" height="40" fill="${p.bg}"/>${back}
+    <path d="M5 41c0-8.5 6.5-12.5 15-12.5S35 32.5 35 41z" fill="${p.shirt}"/>
+    <rect x="17" y="22" width="6" height="8" rx="2" fill="${p.skin}" style="filter:brightness(.9)"/>
+    <ellipse cx="20" cy="17.5" rx="7.6" ry="8.6" fill="${p.skin}"/>${front}
+    <circle cx="17.2" cy="18.6" r=".95" fill="#2a1d17"/><circle cx="22.8" cy="18.6" r=".95" fill="#2a1d17"/>
+    <path d="M18 22.4q2 1.3 4 0" stroke="#7a3e2c" stroke-width=".9" fill="none" stroke-linecap="round"/></svg>`;
+}
+const brandMark = (bg, glyph, size) => `<svg class="ico" width="${size}" height="${size}" viewBox="0 0 40 40" style="border-radius:50%"><rect width="40" height="40" fill="${bg}"/>${glyph}</svg>`;
+const RIDGELINE = (s) => brandMark('#14532d', '<path d="M7 29l9-13 6 8 4-5 7 10z" fill="#bbf7d0"/><circle cx="28" cy="12" r="3" fill="#fde68a"/>', s);
+const BRIGHTLINE = (s) => brandMark('#0f2d4f', '<circle cx="20" cy="20" r="9" fill="none" stroke="#f59e0b" stroke-width="4"/>', s);
+
+// ---------------------------------------------------------------- window builders
+const lights = '<span class="lights"><i></i><i></i><i></i></span>';
+const win = ({ x, y, w, h, title, body, bare = false, z = 1 }) =>
+  `<div class="win" style="left:${x}px;top:${y}px;width:${w}px;height:${h}px;z-index:${z}">${bare ? '' : `<div class="tbar">${lights}<span class="wt">${title}</span></div>`}${body}</div>`;
+
+const MENUS = {
+  thunderbird: ['Thunderbird', 'File', 'Edit', 'View', 'Go', 'Message', 'Events and Tasks', 'Tools', 'Window', 'Help'],
+  firefox: ['Firefox', 'File', 'Edit', 'View', 'History', 'Bookmarks', 'Tools', 'Window', 'Help'],
+  calc: ['LibreOffice', 'File', 'Edit', 'View', 'Insert', 'Format', 'Styles', 'Sheet', 'Data', 'Tools', 'Window', 'Help'],
+  freecad: ['FreeCAD', 'File', 'Edit', 'View', 'Tools', 'Macro', 'Part Design', 'Sketch', 'Window', 'Help'],
+  preview: ['Preview', 'File', 'Edit', 'View', 'Go', 'Tools', 'Window', 'Help'],
+  chat: ['Chat', 'File', 'Edit', 'View', 'History', 'Window', 'Help'],
+};
+const menubar = (app) => `<div class="menubar">${MENUS[app].map((m, i) => i === 0 ? `<b>${m}</b>` : `<span>${m}</span>`).join('')}
+  <span class="right">${ic('battery', 18, '#111', 1.8)}${ic('wifi', 15, '#111', 2.2)}${ic('search', 14, '#111', 2.4)}<span>Tue 15 Dec&nbsp; 9:41</span></span></div>`;
+
+function thunderbird({ x, y, w, h, z, rows, msg }) {
+  const folders = [['inbox', 'Inbox', 3, true], ['pencil', 'Drafts'], ['send', 'Sent'], ['archive', 'Archives'], ['junk', 'Junk'], ['trash', 'Trash']];
+  const body = `
+  <div class="tb-tool"><span class="tb-btn">${ic('download', 15, '#15141a')} Get Messages</span><span class="tb-btn write">${ic('write', 15, '#fff')} Write</span>
+    <span class="tb-search">${ic('search', 14, '#8f8f9d')} Search messages</span>${ic('menu', 18, '#15141a')}</div>
+  <div class="tb-main">
+    <div class="tb-folders"><div class="tb-acct">alex@northpeak.co</div>
+      ${folders.map(([i, n, c, on]) => `<div class="tb-f${on ? ' on' : ''}">${ic(i, 15, on ? '#0061e0' : '#5b5b66')}${n}${c ? `<span class="n">${c}</span>` : ''}</div>`).join('')}
+      <div class="tb-acct" style="margin-top:14px">Local Folders</div><div class="tb-f">${ic('folder', 15, '#5b5b66')}Receipts</div></div>
+    <div class="tb-right">
+      <div class="tb-list"><div class="tb-lh"><span>${ic('star', 12, '#8f8f9d')}</span><span>${ic('clip', 12, '#8f8f9d')}</span><span>Subject</span><span>Correspondents</span><span>Date</span></div>
+        ${rows.map((r) => `<div class="tb-r${r.unread ? ' unread' : ''}${r.sel ? ' sel' : ''}" data-k="${r.k || ''}"><span>${r.star ? ic('star', 12, '#ffa436') : ''}</span><span>${r.clip ? ic('clip', 12, '#5b5b66') : ''}</span><span>${r.subj}</span><span>${r.from}</span><span>${r.date}</span></div>`).join('')}</div>
+      <div class="tb-msg" data-k="tb-msg">${msg}</div>
+    </div>
+  </div>`;
+  return win({ x, y, w, h, z, title: 'Inbox - alex@northpeak.co', body });
+}
+const mailMsg = ({ subj, avatarSvg, from, addr, date, body }) => `
+  <div class="tb-subj">${subj}</div>
+  <div class="tb-from">${avatarSvg}<div><div><b>${from}</b> <span class="tb-meta">&lt;${addr}&gt;</span></div><div class="tb-meta">To: Alex Chen · ${date}</div></div>
+    <span style="margin-left:auto;display:flex;gap:6px">${ic('reply', 16, '#5b5b66')}${ic('fwd', 16, '#5b5b66')}${ic('archive', 16, '#5b5b66')}${ic('trash', 16, '#5b5b66')}</span></div>
+  <div class="tb-body">${body}</div>`;
+
+const browser = ({ x, y, w, h, z, tab, url, page }) => win({ x, y, w, h, z, bare: true, body: `
+  <div class="ff-tabs">${lights}<div class="ff-tab on"><span class="ef-logo" style="width:16px;height:16px;border-radius:4px"></span><span>${tab}</span>${ic('x', 12, '#5b5b66', 2.4)}</div>
+    <div class="ff-tab"><span>${ic('inbox', 14, '#5b5b66')}</span><span>Northpeak Intranet</span></div>${ic('plus', 16, '#5b5b66')}</div>
+  <div class="ff-nav">${ic('left', 18, '#15141a')}${ic('right', 18, '#b0b0b8')}${ic('reload', 16, '#15141a')}
+    <div class="ff-url">${ic('lock', 13, '#15141a')}<span>${url[0]}<em>${url[1]}</em></span></div>${ic('download', 17, '#15141a')}${ic('menu', 18, '#15141a')}</div>${page}` });
+
+const preview = ({ x, y, w, h, z, file, page, pageStyle }) => win({ x, y, w, h, z, bare: true, body: `
+  <div class="pv-tool">${lights}${ic('sidebar', 17, '#555')}<div class="pv-title"><b>${file}</b><span>Page 1 of 1</span></div><span class="grow"></span>
+    ${ic('zoomOut', 17, '#555')}${ic('zoomIn', 17, '#555')}${ic('share', 17, '#555')}${ic('markup', 17, '#555')}${ic('search', 17, '#555')}</div>
+  <div class="pv-area"><div class="pv-page" style="${pageStyle}">${page}</div></div>` });
+
+// ---------------------------------------------------------------- tile runtime
+const CURSOR = '<svg width="22" height="32" viewBox="0 0 22 32"><path d="M2 2v24l6.2-5.6 4 9.2 4.2-1.8-4-9H20z" fill="#000" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>';
+const BTN = { expand: ['⌄', 'icon'], pause: ['Pause', ''], stop: ['Stop', ''], follow: ['Follow up', ''], dismiss: ['×', 'icon'] };
+const params = new URLSearchParams(location.search);
+if (params.has('freeze')) document.head.insertAdjacentHTML('beforeend', '<style>*,*::before,*::after{transition:none!important;animation:none!important}</style>');
+
+function buildTile(id, app, html) {
+  const tile = document.getElementById(id);
+  const scene = document.createElement('div');
+  scene.className = 'scene';
+  scene.innerHTML = menubar(app) + html +
+    '<div class="ring"></div><div class="glass pill"><div class="pill-row"><span class="dot"></span><span class="title"></span><span class="meta"></span><span class="actions"></span></div></div>' +
+    `<div class="cursor" style="left:640px;top:440px">${CURSOR}</div><div class="stamp">Scripted demo</div>`;
+  tile.append(scene);
+  const fit = () => { scene.style.transform = `scale(${tile.clientWidth / 1280})`; };
+  new ResizeObserver(fit).observe(tile); fit();
+  const q = (k) => scene.querySelector(`[data-k="${k}"]`);
+  const pill = (tone, title, meta, buttons) => {
+    scene.querySelector('.dot').dataset.tone = tone;
+    scene.querySelector('.title').textContent = title;
+    scene.querySelector('.meta').textContent = meta;
+    scene.querySelector('.ring').dataset.ring = tone === 'green' ? '' : tone;
+    scene.querySelector('.actions').innerHTML = buttons.map((b) => {
+      const [label, cls] = Array.isArray(b) ? b : BTN[b];
+      return `<span class="btn ${cls}">${label}</span>`;
+    }).join('');
+  };
+  const working = (n, secs, title) => pill('blue', title, `step ${n} · 0:${String(secs).padStart(2, '0')}`, ['expand', 'pause', 'stop']);
+  const cursor = scene.querySelector('.cursor');
+  const move = (k, click = false, dx = 0, dy = 0) => {
+    const s = tile.clientWidth / 1280, box = scene.getBoundingClientRect(), r = q(k).getBoundingClientRect();
+    cursor.style.left = ((r.left - box.left) / s + Math.min(r.width / s / 2, 60) + dx) + 'px';
+    cursor.style.top = ((r.top - box.top) / s + r.height / s / 2 + dy) + 'px';
+    if (click) setTimeout(() => { cursor.classList.remove('click'); void cursor.offsetWidth; cursor.classList.add('click'); }, 720);
+  };
+  const app$ = (name) => { scene.querySelector('.menubar').outerHTML = menubar(name); };
+  return { scene, q, pill, working, move, app: app$ };
+}
+
+function loop(id, reset, frames) {
+  if (params.has('solo') && params.get('solo') !== id) return;
+  if (params.has('freeze')) { reset(); const n = Number(params.get('freeze')); frames.slice(0, n + 1).forEach(([, fn], j) => setTimeout(fn, j * 1300)); return; }
+  let i = 0, due = null;
+  // Each frame is due at an absolute time, so the loop period stays exactly loopMs and record.py's cut has no seam.
+  const tick = () => {
+    if (i === 0) reset();
+    const [delay, fn] = frames[i]; fn(); i = (i + 1) % frames.length;
+    due = (due ?? performance.now()) + delay;
+    setTimeout(tick, due - performance.now());
+  };
+  if (!params.has('record')) { tick(); return; }
+  window.loopMs = frames.reduce((sum, [delay]) => sum + delay, 0);
+  window.startLoop = tick;
+}
+if (params.has('solo')) {
+  document.body.classList.add('solo');
+  document.querySelectorAll('.tile').forEach((t) => { if (t.id !== params.get('solo')) t.closest('td').style.display = 'none'; });
+  document.querySelectorAll('.tile').forEach((t) => { t.style.width = '1280px'; });
+}
+const typeInto = (el, text) => { el.classList.add('on'); el.innerHTML = text; setTimeout(() => el.classList.remove('on'), 900); };
+
+// ---------------------------------------------------------------- 1. expense claim
+(() => {
+  const finance = mailMsg({ subj: 'Reminder: December claims close Friday', avatarSvg: avatar('john', 34), from: 'John Park', addr: 'john.park@northpeak.co', date: 'Today 8:40 AM',
+    body: 'Hi all,<br><br>Please file any December expenses in ExpenseFlow by Friday 5 PM. Attach the receipt and the order number for anything bought online.<br><br>Thanks,<br>John' });
+  const order = mailMsg({ subj: 'Your order #4471 has shipped', avatarSvg: RIDGELINE(34), from: 'Ridgeline Supply', addr: 'orders@ridgeline.example', date: 'Today 9:12 AM',
+    body: `Hi Alex, your order <b>#4471</b> is on its way.<table><tr><td>Ergonomic keyboard × 1</td><td>$129.00</td></tr><tr><td>USB-C hub × 1</td><td>$42.00</td></tr><tr><td>Shipping</td><td>$13.20</td></tr><tr class="tot"><td>Order total</td><td data-k="total">$184.20</td></tr></table>
+      <div style="margin-top:10px;display:flex;gap:8px;align-items:center;color:#5b5b66">${ic('clip', 14, '#5b5b66')} receipt-4471.pdf · 48 KB</div>` });
+  const rows = [
+    { k: 'r-fin', subj: 'Reminder: December claims close Friday', from: 'John Park', date: '8:40 AM', sel: true },
+    { k: 'r-order', subj: 'Your order #4471 has shipped', from: 'Ridgeline Supply', date: '9:12 AM', unread: true, star: true, clip: true },
+    { subj: 'Card ending 6411: 3 new transactions', from: 'Harbor Bank', date: 'Yesterday', unread: true },
+    { subj: 'Offsite agenda', from: 'Jordan Lee', date: 'Yesterday', clip: true },
+    { subj: 'Re: Q1 hiring plan', from: 'Priya Shah', date: 'Mon' },
+    { subj: 'Your itinerary: SFO to JFK', from: 'Travel Desk', date: 'Mon' },
+  ];
+  const field = (label, k, value, cls = '') => `<div class="ef-f"><label>${label}</label><div class="ef-in ${cls}" data-k="${k}">${value}</div></div>`;
+  const page = `<div class="ef"><div class="ef-top"><span class="ef-logo">${ic('receipt', 15, '#fff', 2.4)}</span><b>ExpenseFlow</b><span style="flex:1"></span>${ic('bell', 17, '#cfe9e6')}${avatar('alex', 28)}</div>
+    <div class="ef-main"><div class="ef-nav"><div>${ic('grid', 15, '#3d4a5c')}Dashboard</div><div>${ic('receipt', 15, '#3d4a5c')}My claims</div><div class="on">${ic('plus', 15, '#0f766e')}New claim</div><div>${ic('check', 15, '#3d4a5c')}Approvals</div><div>${ic('users', 15, '#3d4a5c')}Team</div></div>
+      <div class="ef-page"><div class="ef-crumb">My claims / New claim</div><div class="ef-h">New reimbursement claim</div>
+        <div class="ef-card"><div class="ef-grid">
+          ${field('Expense date', 'f-date', '12/09/2026')}${field('Cost center', 'f-cc', 'CC-310 · Design', 'sel')}
+          ${field('Merchant', 'f-merchant', '<span class="ph">e.g. Ridgeline Supply</span>')}${field('Order number', 'f-order', '<span class="ph">#</span>')}
+          ${field('Amount (USD)', 'f-amount', '<span class="ph">0.00</span>')}${field('Category', 'f-cat', '<span class="ph">Choose…</span>', 'sel')}
+          <div class="ef-drop" data-k="f-receipt">${ic('upload', 16, '#6b7785')} Drop the receipt here, or browse</div>
+        </div><div class="ef-actions"><span class="ef-b">Save draft</span><span class="ef-b p" data-k="submit">Submit claim</span></div></div></div></div></div>`;
+  const t = buildTile('t1', 'firefox',
+    thunderbird({ x: 26, y: 96, w: 640, h: 660, z: 1, rows, msg: finance }) +
+    browser({ x: 548, y: 134, w: 706, h: 636, z: 2, tab: 'New claim · ExpenseFlow', url: ['expenseflow.northpeak.co', '/claims/new'], page }));
+  const empty = { 'f-merchant': '<span class="ph">e.g. Ridgeline Supply</span>', 'f-order': '<span class="ph">#</span>', 'f-amount': '<span class="ph">0.00</span>', 'f-cat': '<span class="ph">Choose…</span>' };
+  const reset = () => {
+    Object.entries(empty).forEach(([k, v]) => { t.q(k).innerHTML = v; });
+    const drop = t.q('f-receipt'); drop.classList.remove('done'); drop.innerHTML = `${ic('upload', 16, '#6b7785')} Drop the receipt here, or browse`;
+    t.q('r-fin').classList.add('sel'); t.q('r-order').classList.remove('sel'); t.q('r-order').classList.add('unread');
+    t.q('tb-msg').innerHTML = finance; t.q('submit').classList.remove('hl-amber');
+    t.scene.querySelector('.ef-toast')?.remove();
+    t.scene.querySelectorAll('.win')[0].style.zIndex = 1; t.app('firefox');
+  };
+  const sel = (row) => { t.q('r-fin').classList.remove('sel'); t.q(row).classList.add('sel'); t.q(row).classList.remove('unread'); };
+  loop('t1', reset, [
+    [1200, () => t.pill('blue', 'Thinking', '', ['expand', 'stop'])],
+    [1600, () => { t.working(1, 3, 'Finding the Ridgeline order in Thunderbird'); t.scene.querySelectorAll('.win')[0].style.zIndex = 3; t.app('thunderbird'); t.move('r-order', true); setTimeout(() => { sel('r-order'); t.q('tb-msg').innerHTML = order; }, 750); }],
+    [1500, () => { t.working(2, 8, 'Reading the order total: $184.20'); t.move('total'); setTimeout(() => t.q('total')?.classList.add('hl'), 600); }],
+    [1600, () => { t.working(3, 12, 'Typing the merchant and order number'); t.q('total')?.classList.remove('hl'); t.scene.querySelectorAll('.win')[0].style.zIndex = 1; t.app('firefox'); t.move('f-merchant', true); setTimeout(() => typeInto(t.q('f-merchant'), 'Ridgeline Supply'), 700); setTimeout(() => typeInto(t.q('f-order'), '4471'), 1200); }],
+    [1500, () => { t.working(4, 17, 'Typing 184.20 and choosing Office equipment'); t.move('f-amount', true); setTimeout(() => typeInto(t.q('f-amount'), '184.20'), 700); setTimeout(() => typeInto(t.q('f-cat'), 'Office equipment'), 1150); }],
+    [1400, () => { t.working(5, 22, 'Attaching receipt-4471.pdf'); t.move('f-receipt', true); setTimeout(() => { const d = t.q('f-receipt'); d.classList.add('done'); d.innerHTML = `${ic('file', 16, '#0f766e')} receipt-4471.pdf <span style="color:#6b7785;margin-left:6px">48 KB</span> <span style="margin-left:auto">${ic('ok', 16, '#0f766e', 2.6)}</span>`; }, 700); }],
+    [2700, () => { t.pill('amber', 'Submit the $184.20 claim to ExpenseFlow?', '', [['Submit', 'primary'], ['Skip', '']]); t.move('submit', false, 0, 4); t.q('submit').classList.add('hl-amber'); }],
+    [2600, () => { t.q('submit').classList.remove('hl-amber'); t.move('submit', true, 0, 4); setTimeout(() => t.scene.querySelectorAll('.win')[1].insertAdjacentHTML('beforeend', `<div class="ef-toast pop">${ic('ok', 16, '#34d399', 2.6)} Claim EF-2291 submitted</div>`), 700); t.pill('green', 'Claim EF-2291 submitted for $184.20', '', ['follow', 'dismiss']); }],
+  ]);
+})();
+
+// ---------------------------------------------------------------- 2. purchase sheet
+(() => {
+  const msgs = [
+    ['alex', 'Alex Chen', '9:02 AM', 'Requesting 2 docking stations from TechMax, $240 each, for the new hires.'],
+    ['john', 'John Park', '9:15 AM', 'Approved: Alex\'s docks and Priya\'s keyboard.', '✅ 2'],
+    ['priya', 'Priya Shah', '9:21 AM', 'Keyboard for the lab, TechMax, $89. Thanks John!'],
+    ['mina', 'Mina Ito', '9:40 AM', 'Laptop stand from TechMax, $64. John approved it in DM.'],
+  ];
+  const m = ([a, n, time, text, react]) => `<div class="mm-m">${avatar(a, 36, false)}<div><div class="who">${n}<span class="t">${time}</span></div><p>${text}</p>${react ? `<span class="mm-react">${react}</span>` : ''}</div></div>`;
+  const chat = win({ x: 22, y: 96, w: 560, h: 664, z: 1, title: 'finance-approvals - Northpeak', body: `<div class="mm">
+    <div class="mm-side"><div class="mm-team"><i>N</i>Northpeak ${ic('down', 14, '#fff')}</div>
+      <div class="mm-sec">CHANNELS</div><div class="mm-ch">${ic('hash', 14, 'currentColor')}general</div><div class="mm-ch on">${ic('hash', 14, '#fff')}finance-approvals</div>
+      <div class="mm-ch">${ic('hash', 14, 'currentColor')}it-requests</div><div class="mm-ch">${ic('hash', 14, 'currentColor')}design</div>
+      <div class="mm-sec">DIRECT MESSAGES</div>
+      <div class="mm-ch">${avatar('alex', 18)}Alex Chen</div><div class="mm-ch">${avatar('john', 18)}John Park</div><div class="mm-ch" data-k="dm-sarah">${avatar('sarah', 18)}Sarah Kim</div></div>
+    <div class="mm-main"><div class="mm-head">${ic('hash', 16, '#3f4350')}<b>finance-approvals</b>${ic('star', 14, '#9aa0ab')}<span>Purchases over $50 need an approver here</span><span style="margin-left:auto;display:flex;gap:4px;align-items:center">${ic('users', 15, '#7a8290')} 14</span></div>
+      <div class="mm-feed" data-k="feed">${msgs.map(m).join('')}</div>
+      <div class="mm-comp">${ic('plus', 16, '#9097a3')}<span style="flex:1">Write to finance-approvals</span>${ic('at', 16, '#9097a3')}${ic('smile', 16, '#9097a3')}${ic('send', 16, '#9097a3')}</div></div></div>` });
+  const cols = [['A', 104], ['B', 150], ['C', 82], ['D', 40], ['E', 74], ['F', 74], ['G', 84]];
+  const head = ['Requester', 'Item', 'Vendor', 'Qty', 'Unit cost', 'Total', 'Status'];
+  const grid = `<table><colgroup><col style="width:36px">${cols.map(([, w]) => `<col style="width:${w}px">`).join('')}</colgroup>
+    <tr><th></th>${cols.map(([c]) => `<th data-k="col-${c}">${c}</th>`).join('')}</tr>
+    ${Array.from({ length: 18 }, (_, r) => `<tr class="${r === 0 ? 'hdr' : ''}" data-k="row-${r + 1}"><th data-k="rh-${r + 1}">${r + 1}</th>${cols.map(([c], j) => `<td data-k="${c}${r + 1}" class="${j >= 3 && j <= 5 ? 'num' : ''}">${r === 0 ? head[j] : ''}</td>`).join('')}</tr>`).join('')}</table>`;
+  const lc = (name, color) => ic(name, 17, color, 1.8);
+  const calc = win({ x: 500, y: 128, w: 760, h: 640, z: 2, title: 'Purchase Orders.ods - LibreOffice Calc', body: `
+    <div class="lc-tb">${lc('file', '#2b6cb0')}${lc('folder', '#d69e2e')}${lc('save', '#2b6cb0')}<span class="lc-sep"></span>${lc('print', '#4a5568')}${lc('file', '#c53030')}<span class="lc-sep"></span>
+      ${lc('cut', '#4a5568')}${lc('copy', '#4a5568')}${lc('paste', '#975a16')}<span class="lc-sep"></span>${lc('undo', '#2b6cb0')}${lc('redo', '#2b6cb0')}<span class="lc-sep"></span>
+      ${lc('sort', '#2f855a')}${lc('filter', '#2b6cb0')}${lc('chart', '#c05621')}${lc('sigma', '#2d3748')}</div>
+    <div class="lc-tb"><span class="lc-dd" style="width:120px">Liberation Sans${ic('down', 11, '#555')}</span><span class="lc-dd" style="width:34px">10${ic('down', 11, '#555')}</span><span class="lc-sep"></span>
+      <b style="padding:0 5px;font-size:14px">B</b><i style="padding:0 5px;font-size:14px;font-family:Georgia">I</i><u style="padding:0 5px;font-size:14px">U</u><span class="lc-sep"></span>${lc('alignL', '#4a5568')}${lc('alignC', '#4a5568')}<span class="lc-sep"></span>
+      <span style="padding:0 5px;font-size:14px;color:#2f855a;font-weight:700">$</span><span style="padding:0 5px;font-size:13px;color:#2b6cb0;font-weight:700">%</span><span style="padding:0 5px;font-size:12px;color:#4a5568">0.0</span></div>
+    <div class="lc-fx"><span class="lc-name" data-k="namebox">A1</span>${ic('down', 11, '#555')}<span style="color:#2b6cb0;font-style:italic;font-weight:700;font-family:Georgia">ƒx</span>${ic('sigma', 14, '#333')}<span style="font-weight:700">=</span><span class="lc-form" data-k="formula">Requester</span></div>
+    <div class="lc-grid">${grid}</div>
+    <div class="lc-tabs">${ic('plus', 14, '#555')}<span class="lc-tab on">Requests</span><span class="lc-tab">Vendors</span><span class="lc-tab">Budget</span></div>
+    <div class="lc-status"><span>Sheet 1 of 3</span><span>Default</span><span>English (USA)</span><span style="margin-left:auto" data-k="sum">Sum=0</span><span>100%</span></div>` });
+  const t = buildTile('t2', 'calc', chat + calc);
+  const ROWS = [
+    ['Alex Chen', 'Docking station', 'TechMax', '2', '$240.00', '$480.00', 'Approved'],
+    ['Priya Shah', 'Keyboard', 'TechMax', '1', '$89.00', '$89.00', 'Approved'],
+    ['Mina Ito', 'Laptop stand', 'TechMax', '1', '$64.00', '$64.00', 'Approved'],
+    ['Sarah Kim', '27" monitor', 'TechMax', '2', '$310.00', '$620.00', 'Approved'],
+  ];
+  let selected = null;
+  const select = (cell, formula) => {
+    selected?.classList.remove('sel'); t.scene.querySelectorAll('.lc-grid th.on').forEach((h) => h.classList.remove('on'));
+    selected = t.q(cell); selected.classList.add('sel');
+    t.q('col-' + cell[0]).classList.add('on'); t.q('rh-' + cell.slice(1)).classList.add('on');
+    t.q('namebox').textContent = cell; t.q('formula').textContent = formula ?? selected.textContent;
+  };
+  const fill = (r, data) => {
+    cols.forEach(([c], j) => { const td = t.q(c + r); td.textContent = data[j]; td.classList.toggle('ok', j === 6); });
+    t.q('row-' + r).classList.add('flash'); setTimeout(() => t.q('row-' + r)?.classList.remove('flash'), 900);
+    select('F' + r, `=D${r}*E${r}`);
+    const total = ROWS.slice(0, r - 1).reduce((s, row) => s + Number(row[5].replace(/[$,]/g, '')), 0);
+    t.q('sum').textContent = `Sum=$${total.toLocaleString('en-US', { minimumFractionDigits: 2 })}`;
+  };
+  const reset = () => {
+    for (let r = 3; r <= 6; r++) cols.forEach(([c]) => { t.q(c + r).textContent = ''; t.q(c + r).classList.remove('ok'); });
+    fill(2, ROWS[0]); select('A3', '');
+    t.q('feed').querySelectorAll('.late').forEach((n) => n.remove());
+    t.q('dm-sarah').classList.remove('unread'); t.app('calc');
+  };
+  loop('t2', reset, [
+    [1300, () => t.working(1, 2, 'Reading requests in #finance-approvals')],
+    [1400, () => { t.working(2, 7, 'Adding Priya Shah: keyboard, $89'); t.move('A3', true); setTimeout(() => fill(3, ROWS[1]), 700); }],
+    [1400, () => { t.working(3, 11, 'Adding Mina Ito: laptop stand, $64'); t.move('A4', true); setTimeout(() => fill(4, ROWS[2]), 700); }],
+    [2000, () => {
+      t.q('feed').insertAdjacentHTML('beforeend', `<div class="late"><div class="mm-new">New Messages</div><div class="mm-m pop hl" style="margin:0 8px;border-radius:6px">${avatar('sarah', 36, false)}<div><div class="who">Sarah Kim<span class="t">10:03 AM</span></div><p>Approved: 2 × 27" monitors for design, TechMax, $310 each.</p></div></div></div>`);
+      t.q('dm-sarah').classList.add('unread');
+      t.working(4, 15, 'New message from Sarah. Adding her approval');
+      setTimeout(() => t.move('feed', false, 40, 200), 300);
+    }],
+    [1500, () => { t.working(5, 19, 'Adding Sarah Kim: 2 monitors, $620'); t.move('A5', true); setTimeout(() => fill(5, ROWS[3]), 700); }],
+    [1400, () => { t.working(6, 24, 'Checking every request against the chat'); t.move('G5'); }],
+    [2600, () => t.pill('green', 'Purchase sheet has all 4 approved requests', '', ['follow', 'dismiss'])],
+  ]);
+})();
+
+// ---------------------------------------------------------------- 3. FreeCAD bracket
+(() => {
+  const drawing = `<svg viewBox="0 0 520 600" width="100%" height="100%" font-family="Menlo, monospace" font-size="12">
+    <rect x="10" y="10" width="500" height="580" fill="none" stroke="#111" stroke-width="2"/>
+    <g fill="none" stroke="#111" stroke-width="2">
+      <rect x="70" y="70" width="320" height="148" data-k="d-top"/>
+      <circle cx="140" cy="160" r="12"/><circle cx="320" cy="160" r="12"/>
+      <path d="M70 290 h320 v20 h-300 v110 h-20 z" data-k="d-front"/>
+    </g>
+    <g stroke="#555" stroke-width="1" stroke-dasharray="10 3 2 3"><path d="M140 140 v40 M120 160 h40 M320 140 v40 M300 160 h40"/></g>
+    <g stroke="#1d4ed8" stroke-width="1.2" fill="none"><path d="M70 52 h320 M70 44 v16 M390 44 v16"/><path d="M412 70 v148 M404 70 h16 M404 218 h16"/>
+      <path d="M48 290 v130 M40 290 h16 M40 420 h16"/><path d="M412 290 v20 M404 290 h16 M404 310 h16"/></g>
+    <g fill="#1d4ed8"><text x="218" y="46">130</text><text x="420" y="148">60</text><text x="18" y="360">53</text><text x="420" y="304">8</text><text x="156" y="134">2× Ø8 THRU</text></g>
+    <text x="70" y="250" fill="#555" font-size="11">TOP VIEW</text><text x="110" y="440" fill="#555" font-size="11">FRONT VIEW</text>
+    <g font-size="11"><rect x="250" y="470" width="260" height="120" fill="none" stroke="#111" stroke-width="1.5"/>
+      <path d="M250 500 h260 M250 530 h260 M250 560 h260 M380 500 v90" stroke="#111"/>
+      <text x="260" y="490" font-weight="700" font-size="13">SUPPORT BRACKET</text><text x="260" y="520">MATERIAL</text><text x="390" y="520">AL 6061-T6</text>
+      <text x="260" y="550">SCALE</text><text x="390" y="550">1 : 2</text><text x="260" y="580">DRAWN</text><text x="390" y="580">R. ORTIZ</text></g></svg>`;
+  const fcIcon = (a, b, c) => `<svg class="ico" width="20" height="20" viewBox="0 0 24 24"><path d="M12 3l8 4.5-8 4.5-8-4.5z" fill="${a}" stroke="#222" stroke-width=".8"/><path d="M4 7.5v9l8 4.5v-9z" fill="${b}" stroke="#222" stroke-width=".8"/><path d="M20 7.5v9l-8 4.5v-9z" fill="${c}" stroke="#222" stroke-width=".8"/></svg>`;
+  const sk = '<svg class="ico" width="20" height="20" viewBox="0 0 24 24"><rect x="3" y="5" width="15" height="15" fill="#fff" stroke="#c00" stroke-width="1.6"/><path d="M13 17 21 4" stroke="#e8a317" stroke-width="3"/></svg>';
+  const pad = fcIcon('#f6d24b', '#d7a91b', '#b8860b'), pocket = fcIcon('#6aa1e0', '#3b74c2', '#2b5ca3'), body = fcIcon('#d9e3ef', '#9fb4cf', '#7f97b8');
+  const treeIcon = { doc: ic('file', 14, '#555', 1.8), body, origin: '<svg class="ico" width="14" height="14" viewBox="0 0 24 24"><path d="M12 12h10M12 12V2M12 12l-8 8" stroke-width="2.4" stroke="#c33"/></svg>', sketch: sk, pad, pocket };
+  const ti = (k, icon, label, depth, hidden = false) => `<div class="fc-ti" data-k="${k}" style="padding-left:${6 + depth * 14}px;${hidden ? 'display:none' : ''}">${treeIcon[icon].replace('width="20" height="20"', 'width="15" height="15"')}${label}</div>`;
+  const cad = win({ x: 560, y: 120, w: 700, h: 650, z: 2, title: 'FreeCAD 1.0 - Bracket : 1', body: `
+    <div class="fc-tb">${ic('file', 17, '#2b6cb0', 1.8)}${ic('folder', 17, '#d69e2e', 1.8)}${ic('save', 17, '#2b6cb0', 1.8)}<span class="lc-sep"></span>
+      <span class="lc-dd" style="width:118px">${body.replace('width="20" height="20"', 'width="14" height="14"')} Part Design ${ic('down', 11, '#555')}</span><span class="lc-sep"></span>
+      ${fcIcon('#c8d8ef', '#c8d8ef', '#7f97b8')}${fcIcon('#f3f3f3', '#7f97b8', '#c8d8ef')}<span class="lc-sep"></span>${sk}${pad}${pocket}${fcIcon('#9be09b', '#4caf50', '#2e7d32')}${fcIcon('#f0a0a0', '#d04545', '#a52a2a')}</div>
+    <div class="fc-main"><div class="fc-combo"><div class="fc-ctabs"><span class="on">Model</span><span>Tasks</span></div>
+      <div class="fc-tree">${ti('t-doc', 'doc', '<b>Bracket</b>', 0)}${ti('t-body', 'body', 'Body', 1)}${ti('t-origin', 'origin', 'Origin', 2)}
+        ${ti('t-sk1', 'sketch', 'Sketch', 2, true)}${ti('t-pad', 'pad', 'Pad', 2, true)}${ti('t-sk2', 'sketch', 'Sketch001', 2, true)}${ti('t-pad2', 'pad', 'Pad001', 2, true)}${ti('t-sk3', 'sketch', 'Sketch002', 2, true)}${ti('t-pocket', 'pocket', 'Pocket', 2, true)}</div>
+      <div class="fc-props" data-k="props"></div></div>
+      <div class="fc-view"><svg data-k="model" width="100%" height="100%" viewBox="0 0 500 470"></svg>
+        <svg style="position:absolute;right:14px;top:12px" width="86" height="86" viewBox="0 0 86 86" font-family="Arial" font-size="9" font-weight="700" text-anchor="middle">
+          <path d="M43 8l30 15-30 15-30-15z" fill="#e8ecf2" stroke="#556"/><path d="M13 23v32l30 15V38z" fill="#d1d8e3" stroke="#556"/><path d="M73 23v32L43 70V38z" fill="#bcc6d5" stroke="#556"/>
+          <text x="43" y="26" fill="#334">TOP</text><text x="28" y="52" fill="#334">FRONT</text><text x="58" y="52" fill="#334">RIGHT</text></svg>
+        <svg style="position:absolute;left:16px;bottom:14px" width="70" height="70" viewBox="0 0 70 70" font-family="Arial" font-size="11" font-weight="700">
+          <path d="M30 42 L58 56" stroke="#d22" stroke-width="2.5"/><path d="M30 42 L6 56" stroke="#2a2" stroke-width="2.5"/><path d="M30 42 V8" stroke="#22d" stroke-width="2.5"/>
+          <text x="60" y="66" fill="#d22">X</text><text x="0" y="68" fill="#2a2">Y</text><text x="34" y="12" fill="#22d">Z</text></svg></div></div>
+    <div class="fc-status"><span data-k="fc-status">Ready</span><span>Gesture · 166.42 mm × 104.07 mm</span></div>` });
+  const pdf = preview({ x: 22, y: 100, w: 560, h: 660, z: 1, file: 'bracket-drawing.pdf', page: drawing, pageStyle: 'aspect-ratio:520/600;width:auto;height:100%' });
+  const t = buildTile('t3', 'freecad', pdf + cad);
+
+  const S = 2.05, OX = 200, OY = 170;
+  const iso = (x, y, z) => [OX + (x - y) * 0.866 * S, OY + (x + y) * 0.5 * S - z * S];
+  const poly = (pts, fill, extra = '') => `<polygon points="${pts.map((p) => iso(...p).join(',')).join(' ')}" fill="${fill}" stroke="#111" stroke-width="1.1" stroke-linejoin="round" ${extra}/>`;
+  const box = (x0, x1, y0, y1, z0, z1) =>
+    poly([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], '#d5d7db') +
+    poly([[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]], '#9ea2a9') +
+    poly([[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]], '#b9bcc2');
+  const circle = (cx, cy, z, r, fill) => poly(Array.from({ length: 28 }, (_, i) => [cx + r * Math.cos(i / 28 * 2 * Math.PI), cy + r * Math.sin(i / 28 * 2 * Math.PI), z]), fill);
+  const sketchRect = (z) => `<polyline points="${[[0, 0], [130, 0], [130, 60], [0, 60], [0, 0]].map(([x, y]) => iso(x, y, z).join(',')).join(' ')}" fill="none" stroke="#34e534" stroke-width="2.4"/>`;
+  const render = (stage) => {
+    let s = '';
+    if (stage === 1) s = sketchRect(0);
+    if (stage >= 2) s += box(0, 130, 0, 60, 0, 8);
+    if (stage >= 3) s += box(0, 130, 0, 8, 8, 53);
+    if (stage >= 4) s += circle(30, 34, 8, 4, '#3b3d42') + circle(100, 34, 8, 4, '#3b3d42');
+    if (stage === 5) s = s.replaceAll('#d5d7db', '#8fd08f').replaceAll('#b9bcc2', '#74b874').replaceAll('#9ea2a9', '#5c9e5c');
+    t.q('model').innerHTML = s;
+  };
+  const props = (rows) => { t.q('props').innerHTML = `<div class="g">Property</div>${rows.map(([k, v]) => `<div><span>${k}</span><span>${v}</span></div>`).join('')}`; };
+  const tree = (show, sel) => {
+    ['t-sk1', 't-pad', 't-sk2', 't-pad2', 't-sk3', 't-pocket'].forEach((k) => { t.q(k).style.display = show.includes(k) ? '' : 'none'; });
+    t.scene.querySelectorAll('.fc-ti').forEach((n) => n.classList.toggle('sel', n.dataset.k === sel));
+  };
+  const reset = () => { render(0); tree([], 't-body'); props([['Label', 'Body'], ['Placement', '[0, 0, 0]']]); t.q('fc-status').textContent = 'Ready';
+    t.q('d-top').setAttribute('stroke', '#111'); t.q('d-front').setAttribute('stroke', '#111'); t.app('freecad'); };
+  loop('t3', reset, [
+    [1600, () => { t.working(1, 4, 'Reading the dimensions from the drawing'); t.app('preview'); t.move('d-top'); setTimeout(() => t.q('d-top').setAttribute('stroke', '#2563eb'), 600); }],
+    [1600, () => { t.working(2, 11, 'Sketching the 130 × 60 base'); t.app('freecad'); t.move('model', true, -40, 60); render(1); tree(['t-sk1'], 't-sk1'); props([['Label', 'Sketch'], ['Constraints', '8 · fully constrained']]); t.q('fc-status').textContent = 'Sketch: fully constrained'; }],
+    [1500, () => { t.working(3, 16, 'Padding the base plate 8 mm'); render(2); tree(['t-sk1', 't-pad'], 't-pad'); props([['Label', 'Pad'], ['Type', 'Dimension'], ['Length', '8.00 mm']]); }],
+    [1600, () => { t.q('d-front').setAttribute('stroke', '#2563eb'); t.working(4, 23, 'Padding the upright 45 mm, 53 mm overall'); t.move('model', true, 40, -20); render(3); tree(['t-sk1', 't-pad', 't-sk2', 't-pad2'], 't-pad2'); props([['Label', 'Pad001'], ['Type', 'Dimension'], ['Length', '45.00 mm']]); }],
+    [1500, () => { t.working(5, 29, 'Cutting two Ø8 holes through the base'); t.move('model', true, 0, 90); render(4); tree(['t-sk1', 't-pad', 't-sk2', 't-pad2', 't-sk3', 't-pocket'], 't-pocket'); props([['Label', 'Pocket'], ['Type', 'Through all'], ['Diameter', '8.00 mm']]); }],
+    [1400, () => { t.working(6, 34, 'Exporting bracket.step'); render(5); tree(['t-sk1', 't-pad', 't-sk2', 't-pad2', 't-sk3', 't-pocket'], 't-body'); t.q('fc-status').textContent = 'Exported ~/Documents/bracket.step'; }],
+    [2600, () => t.pill('green', 'Saved bracket.step, matching the drawing', '', ['follow', 'dismiss'])],
+  ]);
+})();
+
+// ---------------------------------------------------------------- 4. ask instead of guessing
+(() => {
+  const invoice = `<div class="inv"><div class="inv-top"><div><div class="inv-logo"><i></i>Brightline Studio</div><div class="sm" style="margin-top:6px">48 Pier Street, Oakland CA<br>billing@brightline.example</div></div>
+      <div style="text-align:right"><h1>INVOICE</h1><div class="sm">No. INV-2207<br>Issued 2 Dec 2026<br>Due 30 Dec 2026</div></div></div>
+    <div class="sm" style="margin-top:18px"><b style="color:#222">Bill to</b><br>Northpeak Co. · Attn: Alex Chen<br>210 Harbor Way, San Francisco CA</div>
+    <table><tr><th>Description</th><th class="r">Qty</th><th class="r">Rate</th><th class="r">Amount</th></tr>
+      <tr><td>Location scouting, harbor shoot</td><td class="r">2</td><td class="r">$800.00</td><td class="r">$1,600.00</td></tr>
+      <tr><td>Equipment package</td><td class="r">1</td><td class="r">$880.00</td><td class="r">$880.00</td></tr>
+      <tr><td>Travel</td><td class="r">1</td><td class="r">$0.00</td><td class="r">$0.00</td></tr></table>
+    <div class="tot" data-k="inv-total"><span>Total due</span><span>$2,480.00</span></div>
+    <div class="sm" style="margin-top:20px">Payment by bank transfer within 28 days. Thank you!</div></div>`;
+  const quote = mailMsg({ subj: 'Re: Harbor shoot quote', avatarSvg: avatar('sam', 34), from: 'Sam Rivera', addr: 'sam@brightline.example', date: 'Nov 20, 4:12 PM',
+    body: `Hi Alex,<br><br>Confirming the quote for the harbor shoot: two days of scouting plus the equipment package.<table><tr><td>Scouting, 2 days</td><td>$1,600.00</td></tr><tr><td>Equipment package</td><td>$1,240.00</td></tr><tr class="tot" data-k="quote-total"><td>Quoted total</td><td>$2,840.00</td></tr></table><br>Best,<br>Sam` });
+  const rows = [
+    { subj: 'Re: Harbor shoot quote', from: 'Sam Rivera', date: 'Nov 20', sel: true, star: true },
+    { subj: 'Invoice INV-2207 from Brightline Studio', from: 'Brightline Billing', date: 'Dec 2', clip: true },
+    { subj: 'Reminder: December claims close Friday', from: 'John Park', date: '8:40 AM' },
+    { subj: 'Card ending 6411: 3 new transactions', from: 'Harbor Bank', date: 'Yesterday' },
+  ];
+  const t = buildTile('t4', 'thunderbird',
+    preview({ x: 22, y: 100, w: 560, h: 660, z: 1, file: 'INV-2207.pdf', page: invoice, pageStyle: '' }) +
+    thunderbird({ x: 540, y: 140, w: 720, h: 620, z: 2, rows, msg: quote }));
+  const marks = ['inv-total', 'quote-total'];
+  const reset = () => { marks.forEach((k) => t.q(k).classList.remove('hl', 'hl-amber')); t.app('thunderbird'); };
+  loop('t4', reset, [
+    [1500, () => { t.working(1, 3, 'Reading the invoice total'); t.app('preview'); t.move('inv-total'); setTimeout(() => t.q('inv-total').classList.add('hl'), 600); }],
+    [1600, () => { t.working(2, 8, 'Checking it against Sam\'s quote in Thunderbird'); t.app('thunderbird'); t.move('quote-total'); setTimeout(() => { marks.forEach((k) => { t.q(k).classList.remove('hl'); t.q(k).classList.add('hl-amber'); }); }, 650); }],
+    [3300, () => t.pill('amber', 'Invoice $2,480, quote $2,840. Use the invoice?', '', [['Use invoice', 'primary'], ['Skip', '']])],
+    [1400, () => { t.q('quote-total').classList.remove('hl-amber'); t.q('inv-total').classList.remove('hl-amber'); t.q('inv-total').classList.add('hl'); t.working(3, 16, 'Using the invoice total, $2,480.00'); }],
+    [2600, () => t.pill('green', 'Payment request filed for $2,480.00', '', ['follow', 'dismiss'])],
+  ]);
+})();
+</script>
+</body>
+</html>

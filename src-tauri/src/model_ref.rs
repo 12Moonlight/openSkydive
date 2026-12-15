@@ -1,0 +1,88 @@
+//! The short form `provider/model`, for example `openrouter/anthropic/claude-haiku-5.5`.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const PROVIDERS: [&str; 7] = [
+    "openrouter",
+    "anthropic",
+    "openai",
+    "google",
+    "ollama",
+    "lmstudio",
+    "custom",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRef {
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ModelRefError {
+    #[error("Use the form provider/model")]
+    Incomplete,
+    #[error("Unknown provider \"{0}\"")]
+    UnknownProvider(String),
+}
+
+impl ModelRef {
+    pub fn parse(text: &str) -> Result<Self, ModelRefError> {
+        let (provider, model) = text.trim().split_once('/').ok_or(ModelRefError::Incomplete)?;
+        if provider.is_empty() || model.is_empty() {
+            return Err(ModelRefError::Incomplete);
+        }
+        if !PROVIDERS.contains(&provider) {
+            return Err(ModelRefError::UnknownProvider(provider.to_string()));
+        }
+        Ok(Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+        })
+    }
+}
+
+impl std::fmt::Display for ModelRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.provider, self.model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_the_provider_from_a_model_id_that_contains_a_slash() {
+        let parsed = ModelRef::parse("openrouter/anthropic/claude-haiku-5.5").unwrap();
+        assert_eq!(parsed.provider, "openrouter");
+        assert_eq!(parsed.model, "anthropic/claude-haiku-5.5");
+    }
+
+    #[test]
+    fn trims_surrounding_spaces() {
+        assert_eq!(ModelRef::parse("  ollama/llama3 ").unwrap().model, "llama3");
+    }
+
+    #[test]
+    fn rejects_incomplete_forms() {
+        for text in ["", "openrouter", "openrouter/", "/model"] {
+            assert_eq!(ModelRef::parse(text), Err(ModelRefError::Incomplete), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_an_unknown_provider_and_names_it() {
+        assert_eq!(
+            ModelRef::parse("acme/model"),
+            Err(ModelRefError::UnknownProvider("acme".into()))
+        );
+    }
+
+    #[test]
+    fn formats_back_to_the_short_form() {
+        let text = "openrouter/anthropic/claude-haiku-5.5";
+        assert_eq!(ModelRef::parse(text).unwrap().to_string(), text);
+    }
+}

@@ -1,0 +1,841 @@
+//! Tauri wiring: windows, tray, global shortcuts and the commands the web views call.
+//! Decisions live in the tested modules; this file only connects them to the OS.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use tauri::menu::{IconMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+use crate::agent::{bridge_dir, Agent};
+use crate::backend::Invocation;
+use crate::esc_esc::EscEsc;
+use crate::focus::{system_focus, SystemFocus};
+use crate::history::{History, HistoryEntry};
+use crate::key_hold::{self, KeyLine};
+use crate::keys::{self, key_variable, SystemVault};
+use crate::layout::{bar_origin, clamp_size, needs_move, popover_origin, Area, Placement};
+use crate::login_env;
+use crate::permissions::{self, Permissions};
+use crate::remote::{self, RemoteAction, RemoteHub, Reply};
+use crate::settings::{Appearance, FileStore, Settings, SettingsStore};
+use crate::shortcuts::{self, Platform};
+
+const BAR: &str = "bar";
+const INK: &str = "ink";
+const SETTINGS: &str = "settings";
+const MASCOT: &str = "mascot";
+const WELCOME: &str = "welcome";
+const ESCAPE: &str = "Escape";
+
+struct Core {
+    agent: Arc<Agent>,
+    /// Commands for the bridge, handed to one worker thread so the UI never waits and order is kept.
+    commands: Mutex<mpsc::Sender<String>>,
+    /// Whether a task runs, so Esc should be held as a global shortcut.
+    escape_on: AtomicBool,
+    /// Whether a step of the agent is pressing keys, so Esc is let go until it is over.
+    agent_keys: AtomicBool,
+    store: FileStore,
+    history: History,
+    focus: Mutex<SystemFocus>,
+    esc: Mutex<EscEsc>,
+    /// Shortcut id to action name.
+    bound: Mutex<HashMap<u32, String>>,
+    /// Present while other agents may connect (Settings → Privacy and safety).
+    remote: Mutex<Option<RemoteHub>>,
+    /// The client whose run_task or begin is waiting for the overlay to start it.
+    pending_remote: Mutex<Option<Reply>>,
+    /// Step id to the client that sent the step, until the bridge answers it.
+    pending_steps: Mutex<HashMap<String, Reply>>,
+    mcp_file: PathBuf,
+    /// Where the tray icon was last clicked, in logical pixels, for the popover style.
+    tray_icon: Mutex<Option<Area>>,
+    /// Where the bar was last put, so an unchanged size never touches the window.
+    placed: Mutex<Option<Placement>>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The overlay stays out of screenshots, so the agent never sees itself; a recording
+/// made for development (scripts/record-overlay.sh) turns that off.
+fn hidden_from_capture() -> bool {
+    std::env::var_os("OPENSKYDIVE_RECORDING").is_none()
+}
+
+/// True when the scripted demo agent runs instead of a model (scripts/start.sh --demo).
+fn demo() -> bool {
+    std::env::var("OPENSKYDIVE_FAKE").is_ok_and(|v| v == "1")
+}
+
+fn bridge_invocation(app: &AppHandle) -> Invocation {
+    let settings = app.state::<Core>().store.load();
+    let dir = bridge_dir(app.path().resource_dir().ok());
+    let fake = demo();
+    let mut invocation = Invocation::bridge(&dir, fake, cfg!(windows));
+    invocation
+        .env
+        .push(("OPENSKYDIVE_PROVIDER".into(), settings.model.provider.clone()));
+    invocation
+        .env
+        .push(("OPENSKYDIVE_MODEL".into(), settings.model.model.clone()));
+    if !settings.confirm_risky {
+        invocation.args.push("--no-confirm".into());
+    }
+    if settings.confirm_all {
+        invocation.args.push("--confirm-all".into());
+    }
+    let pause = if settings.pause_on_input { "1" } else { "0" };
+    invocation.env.push(("OPENSKYDIVE_PAUSE_ON_INPUT".into(), pause.into()));
+    invocation.env.push(("PYTHONUNBUFFERED".into(), "1".into()));
+    if let Some(name) = key_variable(&settings.model.provider) {
+        if let Some(value) = keys::find_key(name, &login_env::lookup, &SystemVault) {
+            invocation.env.push((name.into(), value));
+        }
+    }
+    invocation
+}
+
+fn window(app: &AppHandle, label: &str) -> Option<WebviewWindow> {
+    app.get_webview_window(label)
+}
+
+fn work_area(win: &WebviewWindow) -> Option<(Area, f64)> {
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten())?;
+    let scale = monitor.scale_factor();
+    let rect = monitor.work_area();
+    let area = Area {
+        x: rect.position.x as f64 / scale,
+        y: rect.position.y as f64 / scale,
+        w: rect.size.width as f64 / scale,
+        h: rect.size.height as f64 / scale,
+    };
+    Some((area, scale))
+}
+
+fn cover_screen(win: &WebviewWindow) {
+    if let Some(monitor) = win.primary_monitor().ok().flatten() {
+        let _ = win.set_position(*monitor.position());
+        let _ = win.set_size(*monitor.size());
+    }
+}
+
+// ---- commands -------------------------------------------------------------
+
+#[tauri::command]
+fn send_command(core: tauri::State<'_, Core>, line: String) {
+    let _ = core.commands.lock().unwrap().send(line.clone());
+    if let Some(task) = started_task(&line) {
+        if let Some(reply) = core.pending_remote.lock().unwrap().take() {
+            reply.send(&serde_json::json!({ "type": "accepted", "task": task }).to_string());
+        }
+    }
+}
+
+/// The task id of a `start` command line.
+fn started_task(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if !["start", "drive"].contains(&value.get("type")?.as_str()?) {
+        return None;
+    }
+    value.get("task")?.as_str().map(str::to_string)
+}
+
+#[tauri::command]
+fn place_bar(app: AppHandle, width: f64, height: f64) {
+    let Some(bar) = window(&app, BAR) else { return };
+    let Some((area, _)) = work_area(&bar) else { return };
+    let (w, h) = clamp_size(area, width.ceil(), height.ceil());
+    let core = app.state::<Core>();
+    let icon = *core.tray_icon.lock().unwrap();
+    let (x, y) = match (core.store.load().appearance, icon) {
+        (Appearance::Popover, Some(icon)) => popover_origin(icon, area, w, h),
+        _ => bar_origin(area, w),
+    };
+    let mut last = core.placed.lock().unwrap();
+    if !needs_move(*last, (x, y, w, h)) {
+        return;
+    }
+    *last = Some((x, y, w, h));
+    if std::env::var_os("OPENSKYDIVE_TRACE_LAYOUT").is_some() {
+        eprintln!("openSkydive layout: place_bar {w}x{h} at {x},{y}");
+    }
+    let _ = bar.set_size(LogicalSize::new(w, h));
+    let _ = bar.set_position(LogicalPosition::new(x, y));
+}
+
+#[tauri::command]
+fn show_bar(app: AppHandle) {
+    if let Some(bar) = window(&app, BAR) {
+        let _ = bar.show();
+    }
+}
+
+#[tauri::command]
+fn hide_bar(app: AppHandle) {
+    if let Some(bar) = window(&app, BAR) {
+        let _ = bar.hide();
+    }
+}
+
+#[tauri::command]
+fn take_focus(app: AppHandle, core: tauri::State<'_, Core>) {
+    core.focus.lock().unwrap().remember();
+    if let Some(bar) = window(&app, BAR) {
+        let _ = bar.show();
+        let _ = bar.set_focus();
+    }
+}
+
+#[tauri::command]
+fn return_focus(core: tauri::State<'_, Core>) {
+    core.focus.lock().unwrap().restore();
+}
+
+#[tauri::command]
+fn set_escape(app: AppHandle, on: bool) {
+    let core = app.state::<Core>();
+    core.escape_on.store(on, Ordering::SeqCst);
+    if on {
+        core.esc.lock().unwrap().reset();
+    }
+    sync_escape(&app);
+}
+
+/// Holds Esc or lets it go, as the task and the agent's current step need.
+fn sync_escape(app: &AppHandle) {
+    let core = app.state::<Core>();
+    let wanted = key_hold::esc_wanted(
+        core.escape_on.load(Ordering::SeqCst),
+        core.agent_keys.load(Ordering::SeqCst),
+    );
+    if wanted {
+        register_escape(app);
+    } else if let Ok(shortcut) = ESCAPE.parse::<Shortcut>() {
+        let _ = app.global_shortcut().unregister(shortcut);
+    }
+}
+
+/// Handles the bridge's lines about Esc. True when the line is for the core alone.
+fn handle_key_line(app: &AppHandle, line: &str) -> bool {
+    let core = app.state::<Core>();
+    match key_hold::read(line) {
+        KeyLine::Hold(task) => {
+            core.agent_keys.store(true, Ordering::SeqCst);
+            let handle = app.clone();
+            // Shortcuts are changed on the main thread; the bridge is told only once Esc is free.
+            let _ = app.run_on_main_thread(move || {
+                sync_escape(&handle);
+                let core = handle.state::<Core>();
+                let _ = core.commands.lock().unwrap().send(key_hold::ready_command(&task));
+            });
+            true
+        }
+        seen @ (KeyLine::Free | KeyLine::Ended) => {
+            if core.agent_keys.swap(false, Ordering::SeqCst) {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    handle.state::<Core>().esc.lock().unwrap().reset();
+                    sync_escape(&handle);
+                });
+            }
+            seen == KeyLine::Free
+        }
+        KeyLine::Other => false,
+    }
+}
+
+fn register_escape(app: &AppHandle) {
+    let Ok(shortcut) = ESCAPE.parse::<Shortcut>() else {
+        return;
+    };
+    let _ = app.global_shortcut().register(shortcut);
+    app.state::<Core>()
+        .bound
+        .lock()
+        .unwrap()
+        .insert(shortcut.id(), "escape".into());
+}
+
+#[tauri::command]
+fn forward_state(app: AppHandle, state: serde_json::Value) {
+    let _ = app.emit_to(INK, "overlay-state", &state);
+    let _ = app.emit_to(MASCOT, "overlay-state", &state);
+}
+
+#[tauri::command]
+fn mascot_clicked(app: AppHandle) {
+    shortcut_fired(&app, "toggle");
+}
+
+#[tauri::command]
+fn get_settings(core: tauri::State<'_, Core>) -> Settings {
+    core.store.load()
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, core: tauri::State<'_, Core>, settings: Settings) -> Result<(), String> {
+    let clashes = shortcuts::find_clashes(&shortcuts::resolve(Platform::current(), &settings.shortcuts));
+    if let Some(clash) = clashes.first() {
+        return Err(format!("{} is used by {}", clash.keys, clash.actions.join(" and ")));
+    }
+    let before = core.store.load();
+    core.store.save(&settings).map_err(|e| e.to_string())?;
+    if before.model != settings.model
+        || before.confirm_risky != settings.confirm_risky
+        || before.confirm_all != settings.confirm_all
+        || before.pause_on_input != settings.pause_on_input
+    {
+        core.agent.restart();
+    }
+    if before.appearance != settings.appearance {
+        show_mascot(&app, settings.appearance == Appearance::Mascot);
+    }
+    if before.mcp_enabled != settings.mcp_enabled {
+        set_remote(&app, settings.mcp_enabled);
+    }
+    if before.shortcuts != settings.shortcuts {
+        bind_shortcuts(&app, &settings);
+    }
+    let _ = app.emit("settings-changed", &settings);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_bindings(core: tauri::State<'_, Core>) -> shortcuts::Bindings {
+    shortcuts::resolve(Platform::current(), &core.store.load().shortcuts)
+}
+
+#[tauri::command]
+fn platform() -> &'static str {
+    Platform::current().name()
+}
+
+#[derive(Deserialize)]
+struct NewEntry {
+    request: String,
+    mode: String,
+    outcome: String,
+    summary: String,
+    steps: u32,
+}
+
+#[tauri::command]
+fn record_history(core: tauri::State<'_, Core>, entry: NewEntry) {
+    let settings = core.store.load();
+    if !settings.keep_history || settings.private_mode {
+        return;
+    }
+    let entry = HistoryEntry {
+        at_ms: now_ms(),
+        request: entry.request,
+        mode: entry.mode,
+        outcome: entry.outcome,
+        summary: entry.summary,
+        steps: entry.steps,
+    };
+    let _ = core.history.append(&entry);
+}
+
+#[tauri::command]
+fn list_history(core: tauri::State<'_, Core>) -> Vec<HistoryEntry> {
+    core.history.list(200)
+}
+
+#[tauri::command]
+fn clear_history(core: tauri::State<'_, Core>) -> Result<(), String> {
+    core.history.clear().map_err(|e| e.to_string())
+}
+
+/// Async, so a slow login shell never holds up the main thread.
+#[tauri::command]
+async fn key_status(app: AppHandle) -> serde_json::Value {
+    let provider = app.state::<Core>().store.load().model.provider;
+    let variable = key_variable(&provider);
+    let found = variable
+        .map(|name| keys::find_key(name, &login_env::lookup, &SystemVault).is_some())
+        .unwrap_or(true);
+    serde_json::json!({ "variable": variable, "found": found })
+}
+
+#[tauri::command]
+fn store_key(core: tauri::State<'_, Core>, variable: String, key: String) -> Result<(), String> {
+    keys::store_key(&SystemVault, &variable, &key)?;
+    core.agent.restart();
+    Ok(())
+}
+
+/// Async: the check starts the helper, which takes a moment.
+#[tauri::command]
+async fn permission_status(app: AppHandle) -> Result<Permissions, String> {
+    permissions::check(&bridge_dir(app.path().resource_dir().ok()))
+}
+
+#[tauri::command]
+async fn open_permission_guide(app: AppHandle) -> Result<(), String> {
+    permissions::request(&bridge_dir(app.path().resource_dir().ok()))
+}
+
+#[tauri::command]
+fn close_welcome(app: AppHandle) {
+    if let Some(welcome) = window(&app, WELCOME) {
+        let _ = welcome.close();
+    }
+}
+
+/// Whether the agent is missing a permission or its key, so the welcome window should open.
+fn needs_welcome(app: &AppHandle) -> bool {
+    let granted = permissions::check(&bridge_dir(app.path().resource_dir().ok())).is_ok_and(|p| p.all());
+    let provider = app.state::<Core>().store.load().model.provider;
+    let key =
+        key_variable(&provider).is_none_or(|name| keys::find_key(name, &login_env::lookup, &SystemVault).is_some());
+    !(granted && key)
+}
+
+fn show_welcome(app: &AppHandle) {
+    if let Some(existing) = window(app, WELCOME) {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return;
+    }
+    let url = WebviewUrl::App("index.html?view=welcome".into());
+    let _ = WebviewWindowBuilder::new(app, WELCOME, url)
+        .title("Welcome to openSkydive")
+        .inner_size(520.0, 440.0)
+        .resizable(false)
+        .center()
+        .build()
+        .map(|w| w.set_focus());
+}
+
+/// Async: building a window from a sync command can deadlock on Windows.
+#[tauri::command]
+async fn open_settings(app: AppHandle, pane: Option<String>) {
+    show_settings(&app, pane.as_deref().unwrap_or("models"));
+}
+
+// ---- windows, tray, shortcuts ---------------------------------------------
+
+fn show_settings(app: &AppHandle, pane: &str) {
+    if let Some(existing) = window(app, SETTINGS) {
+        let _ = existing.emit("show-pane", pane);
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return;
+    }
+    let url = WebviewUrl::App(format!("index.html?view=settings&pane={pane}").into());
+    let _ = WebviewWindowBuilder::new(app, SETTINGS, url)
+        .title("openSkydive Settings")
+        .inner_size(860.0, 620.0)
+        .min_inner_size(720.0, 520.0)
+        .build()
+        .map(|w| w.set_focus());
+}
+
+/// Native glass behind the bar: vibrancy on macOS. Windows draws the CSS tint alone for now.
+fn glass_effect() -> tauri::utils::config::WindowEffectsConfig {
+    use tauri::window::{Effect, EffectState, EffectsBuilder};
+    let effect = if cfg!(target_os = "macos") {
+        Effect::HudWindow
+    } else {
+        Effect::Acrylic
+    };
+    EffectsBuilder::new()
+        .effect(effect)
+        .state(EffectState::Active)
+        .radius(24.0)
+        .build()
+}
+
+fn build_overlay_windows(app: &AppHandle) -> tauri::Result<()> {
+    let bar = WebviewWindowBuilder::new(app, BAR, WebviewUrl::App("index.html?view=bar".into()))
+        .title("openSkydive")
+        .transparent(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .visible(false)
+        .visible_on_all_workspaces(true)
+        // Kept out of screen captures, so the agent never sees the overlay in its screenshots.
+        .content_protected(hidden_from_capture())
+        .accept_first_mouse(true)
+        .inner_size(600.0, 92.0)
+        .effects(glass_effect())
+        .build()?;
+    let _ = bar;
+    let ink = WebviewWindowBuilder::new(app, INK, WebviewUrl::App("index.html?view=ink".into()))
+        .title("openSkydive ink")
+        .transparent(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .focusable(false)
+        .visible_on_all_workspaces(true)
+        // Kept out of screen captures, so the agent never sees the overlay in its screenshots.
+        .content_protected(hidden_from_capture())
+        .visible(false)
+        .build()?;
+    WebviewWindowBuilder::new(app, MASCOT, WebviewUrl::App("index.html?view=mascot".into()))
+        .title("openSkydive mascot")
+        .transparent(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .visible_on_all_workspaces(true)
+        // Kept out of screen captures, so the agent never sees the overlay in its screenshots.
+        .content_protected(hidden_from_capture())
+        .accept_first_mouse(true)
+        .inner_size(MASCOT_SIZE.0, MASCOT_SIZE.1)
+        .visible(false)
+        .build()?;
+    above_the_dock(&ink);
+    ink.set_ignore_cursor_events(true)?;
+    ink.show()?;
+    // Placed once it is up: at this level, showing it moves it off the top of the screen.
+    cover_screen(&ink);
+    Ok(())
+}
+
+/// macOS window levels: the Dock draws at 20, so the ink must sit higher to mark a Dock icon.
+const DOCK_LEVEL: isize = 20;
+/// NSStatusWindowLevel: above the Dock, below menus and system alerts.
+const INK_LEVEL: isize = 25;
+/// NSPopUpMenuWindowLevel: menus must still open over the ink.
+const POP_UP_MENU_LEVEL: isize = 101;
+const _: () = assert!(INK_LEVEL > DOCK_LEVEL && INK_LEVEL < POP_UP_MENU_LEVEL);
+
+/// Raises the ink window above the Dock, so a guide circle around a Dock icon is not hidden under it.
+#[cfg(target_os = "macos")]
+fn above_the_dock(window: &WebviewWindow) {
+    let Ok(ns_window) = window.ns_window() else { return };
+    let ns_window = ns_window.cast::<objc2::runtime::AnyObject>();
+    if ns_window.is_null() {
+        return;
+    }
+    // SAFETY: Tauri hands back this window's live NSWindow, and setup runs on the main thread.
+    unsafe {
+        let _: () = objc2::msg_send![ns_window, setLevel: INK_LEVEL];
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn above_the_dock(_window: &WebviewWindow) {}
+
+const MASCOT_SIZE: (f64, f64) = (240.0, 180.0);
+const MASCOT_MARGIN: f64 = 16.0;
+
+/// Shows Beebou in the bottom-right corner of the screen, or hides it.
+fn show_mascot(app: &AppHandle, on: bool) {
+    let Some(mascot) = window(app, MASCOT) else { return };
+    if !on {
+        let _ = mascot.hide();
+        return;
+    }
+    if let Some((area, _)) = work_area(&mascot) {
+        let x = area.x + area.w - MASCOT_SIZE.0 - MASCOT_MARGIN;
+        let y = area.y + area.h - MASCOT_SIZE.1 - MASCOT_MARGIN;
+        let _ = mascot.set_position(LogicalPosition::new(x, y));
+    }
+    let _ = mascot.show();
+}
+
+fn remember_tray_icon(app: &AppHandle, rect: tauri::Rect) {
+    let scale = window(app, BAR).and_then(|bar| bar.scale_factor().ok()).unwrap_or(1.0);
+    let position = rect.position.to_logical::<f64>(scale);
+    let size = rect.size.to_logical::<f64>(scale);
+    let icon = Area {
+        x: position.x,
+        y: position.y,
+        w: size.width,
+        h: size.height,
+    };
+    *app.state::<Core>().tray_icon.lock().unwrap() = Some(icon);
+}
+
+/// The menu bar glyph: one colour, drawn as a template so macOS tints it for light and dark menu bars.
+const TRAY_GLYPH: tauri::image::Image<'static> = tauri::include_image!("icons/tray-template.png");
+/// The app icon, shown beside the name at the top of the tray menu.
+const MENU_ICON: tauri::image::Image<'static> = tauri::include_image!("icons/32x32.png");
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let header = IconMenuItem::with_id(app, "about", "openSkydive", true, Some(MENU_ICON), None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Open openSkydive", true, None::<&str>)?;
+    let history = MenuItem::with_id(app, "history", "History", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
+    let welcome = MenuItem::with_id(app, "welcome", "Permissions and key…", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit openSkydive", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let top = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&header, &top, &open, &history, &settings, &welcome, &separator, &quit])?;
+    let tray = TrayIconBuilder::with_id("main")
+        .menu(&menu)
+        .tooltip("openSkydive")
+        .show_menu_on_left_click(false);
+    // macOS menu bars take a template glyph; Windows trays show the full-colour app icon.
+    let tray = if cfg!(target_os = "macos") {
+        tray.icon_templated(TRAY_GLYPH)
+    } else {
+        match app.default_window_icon() {
+            Some(icon) => tray.icon(icon.clone()),
+            None => tray,
+        }
+    };
+    tray.on_tray_icon_event(|tray, event| {
+        if let TrayIconEvent::Click {
+            rect,
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            remember_tray_icon(tray.app_handle(), rect);
+            shortcut_fired(tray.app_handle(), "toggle");
+        }
+    })
+    .on_menu_event(|app, event| match event.id.as_ref() {
+        "open" | "about" => shortcut_fired(app, "toggle"),
+        "history" => show_settings(app, "history"),
+        "settings" => show_settings(app, "models"),
+        "welcome" => show_welcome(app),
+        "quit" => app.exit(0),
+        _ => {}
+    })
+    .build(app)?;
+    Ok(())
+}
+
+/// Opens or closes the door for other agents. The token changes every time it opens.
+fn set_remote(app: &AppHandle, on: bool) {
+    let core = app.state::<Core>();
+    let mut remote = core.remote.lock().unwrap();
+    *remote = None;
+    let _ = std::fs::remove_file(&core.mcp_file);
+    if !on {
+        return;
+    }
+    let token = remote::new_token();
+    let handle = app.clone();
+    let hub = RemoteHub::start(token.clone(), move |action, reply| {
+        let core = handle.state::<Core>();
+        if core.remote.lock().unwrap().is_none() {
+            return;
+        }
+        if let Some(line) = action.bridge_line() {
+            if let RemoteAction::Step { id, .. } = &action {
+                core.pending_steps.lock().unwrap().insert(id.clone(), reply);
+            }
+            let _ = core.commands.lock().unwrap().send(line);
+            return;
+        }
+        if action.starts_task() {
+            if core.agent.is_busy() {
+                return reply.send(r#"{"type":"rejected","reason":"busy"}"#);
+            }
+            *core.pending_remote.lock().unwrap() = Some(reply);
+        }
+        if let Some(request) = action.overlay_request() {
+            let _ = handle.emit_to(BAR, "remote", request);
+        }
+    });
+    match hub {
+        Ok(hub) => {
+            if remote::write_connection_file(&core.mcp_file, hub.port(), &token).is_ok() {
+                *remote = Some(hub);
+            }
+        }
+        Err(error) => eprintln!("openSkydive: could not open the MCP socket: {error}"),
+    }
+}
+
+fn bind_shortcuts(app: &AppHandle, settings: &Settings) {
+    let registry = app.global_shortcut();
+    let _ = registry.unregister_all();
+    let core = app.state::<Core>();
+    let mut bound = core.bound.lock().unwrap();
+    bound.clear();
+    let resolved = shortcuts::resolve(Platform::current(), &settings.shortcuts);
+    for (action, keys) in shortcuts::global_bindings(&resolved) {
+        match keys.parse::<Shortcut>() {
+            Ok(shortcut) if registry.register(shortcut).is_ok() => {
+                bound.insert(shortcut.id(), action);
+            }
+            _ => eprintln!("openSkydive: could not bind {keys} for {action}"),
+        }
+    }
+    drop(bound);
+    if key_hold::esc_wanted(
+        core.escape_on.load(Ordering::SeqCst),
+        core.agent_keys.load(Ordering::SeqCst),
+    ) {
+        register_escape(app);
+    }
+}
+
+fn shortcut_fired(app: &AppHandle, action: &str) {
+    match action {
+        "escape" => {
+            if app.state::<Core>().esc.lock().unwrap().press(Instant::now()) {
+                let _ = app.emit_to(BAR, "shortcut", "stop");
+            }
+        }
+        other => {
+            let _ = app.emit_to(BAR, "shortcut", other);
+        }
+    }
+}
+
+/// Runs the MCP server instead of the app when the command line starts with `--mcp`.
+fn serve_mcp_if_asked(package: &tauri::PackageInfo) {
+    let command_line: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    match crate::mcp_mode::arguments(&command_line) {
+        Some(Ok(arguments)) => {
+            let resources = tauri::utils::platform::resource_dir(package, &tauri::Env::default());
+            std::process::exit(crate::mcp_mode::serve(&bridge_dir(resources.ok()), &arguments));
+        }
+        Some(Err(argument)) => {
+            eprintln!("openSkydive --mcp: this argument is not valid Unicode: {argument:?}");
+            std::process::exit(2);
+        }
+        None => {}
+    }
+}
+
+pub fn run() {
+    let context = tauri::generate_context!();
+    serve_mcp_if_asked(context.package_info());
+    let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(|app, shortcut, event| {
+            if event.state() != ShortcutState::Pressed {
+                return;
+            }
+            let action = app.state::<Core>().bound.lock().unwrap().get(&shortcut.id()).cloned();
+            if let Some(action) = action {
+                shortcut_fired(app, &action);
+            }
+        })
+        .build();
+
+    tauri::Builder::default()
+        .plugin(shortcut_plugin)
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            let home = std::env::var(crate::dev_home::VARIABLE).ok();
+            let (config, data) = crate::dev_home::folders(
+                home.as_deref(),
+                app.path().app_config_dir()?,
+                app.path().app_data_dir()?,
+            );
+            let handle = app.handle().clone();
+            let sink_handle = handle.clone();
+            let sink = Arc::new(move |line: String| {
+                if handle_key_line(&sink_handle, &line) {
+                    return;
+                }
+                // A step's answer may carry screenshots: it goes to its sender only, never to the overlay.
+                if let Some(id) = remote::reply_id(&line) {
+                    let sender = sink_handle.state::<Core>().pending_steps.lock().unwrap().remove(&id);
+                    if let Some(reply) = sender {
+                        reply.send(&line);
+                    }
+                    return;
+                }
+                if let Some(hub) = sink_handle.state::<Core>().remote.lock().unwrap().as_ref() {
+                    hub.broadcast(&line);
+                }
+                let _ = sink_handle.emit_to(BAR, "agent-event", line);
+            });
+            let invocation_handle = handle.clone();
+            let agent = Arc::new(Agent::new(move || bridge_invocation(&invocation_handle), sink));
+            let (commands, queue) = mpsc::channel::<String>();
+            let worker = agent.clone();
+            std::thread::spawn(move || queue.iter().for_each(|line| worker.send(&line)));
+            app.manage(Core {
+                agent,
+                commands: Mutex::new(commands),
+                escape_on: AtomicBool::new(false),
+                agent_keys: AtomicBool::new(false),
+                store: FileStore::new(config.join("settings.json")),
+                history: History::new(data.join("history.jsonl")),
+                focus: Mutex::new(system_focus()),
+                esc: Mutex::new(EscEsc::new()),
+                bound: Mutex::new(HashMap::new()),
+                remote: Mutex::new(None),
+                pending_remote: Mutex::new(None),
+                pending_steps: Mutex::new(HashMap::new()),
+                tray_icon: Mutex::new(None),
+                placed: Mutex::new(None),
+                mcp_file: std::env::var_os("OPENSKYDIVE_MCP_FILE")
+                    .map(PathBuf::from)
+                    .unwrap_or(data.join("mcp.json")),
+            });
+            build_overlay_windows(&handle)?;
+            build_tray(&handle)?;
+            let settings = handle.state::<Core>().store.load();
+            bind_shortcuts(&handle, &settings);
+            set_remote(&handle, settings.mcp_enabled);
+            show_mascot(&handle, settings.appearance == Appearance::Mascot);
+            if !demo() {
+                // The check starts the helper and may ask the login shell for the key: off the main thread.
+                let checking = handle.clone();
+                std::thread::spawn(move || {
+                    if needs_welcome(&checking) {
+                        let shown = checking.clone();
+                        let _ = checking.run_on_main_thread(move || show_welcome(&shown));
+                    }
+                });
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            send_command,
+            place_bar,
+            show_bar,
+            hide_bar,
+            take_focus,
+            return_focus,
+            set_escape,
+            permission_status,
+            open_permission_guide,
+            close_welcome,
+            forward_state,
+            mascot_clicked,
+            get_settings,
+            save_settings,
+            get_bindings,
+            platform,
+            record_history,
+            list_history,
+            clear_history,
+            key_status,
+            store_key,
+            open_settings,
+        ])
+        .run(context)
+        .expect("openSkydive failed to start");
+}

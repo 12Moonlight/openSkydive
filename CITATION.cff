@@ -1,0 +1,62 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using these metadata."
+type: software
+title: "openSkydive: An Open-Source Desktop Overlay for Computer-Use Agents"
+authors:
+  - given-names: Kai
+    family-names: Yuan
+  - given-names: Hongxing
+    family-names: Wang
+abstract: "openSkydive is a desktop overlay for macOS and Windows that runs a computer-use agent in your apps and shows each step while it works."
+version: 0.1.0
+license: Apache-2.0
+repository-code: "https://github.com/ThinkFlowLab/openSkydive"
+url: "https://github.com/ThinkFlowLab/openSkydive"
+keywords:
+  - computer use
+  - GUI agents
+  - desktop automation
+  - MCP
+references:
+  - type: article
+    title: "Towards Hyper Agents for Long-Horizon Computer Use: Harness Mechanisms in openJiuwen"
+    authors:
+      - given-names: Tao
+        family-names: Yu
+      - given-names: Xinyu
+        family-names: Zhang
+      - given-names: Kwangyang
+        family-names: Chia
+      - given-names: Zhiwen
+        family-names: Huang
+      - given-names: Xiaoneng
+        family-names: Xiang
+      - given-names: Yangkai
+        family-names: Ding
+      - given-names: Ruifeng
+        family-names: Shi
+      - given-names: Zheng
+        family-names: Wang
+      - given-names: Bingzheng
+        family-names: Gan
+      - given-names: Lan
+        family-names: Hu
+      - given-names: Tuo
+        family-names: Xu
+      - given-names: Hongbo
+        family-names: Wang
+      - given-names: Qi
+        family-names: Ye
+      - given-names: Xuefeng
+        family-names: Jin
+      - given-names: Zhangchun
+        family-names: Zhao
+    date-published: 2026-11-27
+    doi: 10.48550/arXiv.2611.36988
+    url: "https://arxiv.org/abs/2611.36988"
+  - type: software
+    title: "openJiuwen computer-use"
+    authors:
+      - name: openJiuwen
+    license: Apache-2.0
+    repository-code: "https://github.com/openJiuwen-ai/computer-use"

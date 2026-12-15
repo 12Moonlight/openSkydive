@@ -1,0 +1,387 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { defaultBindings } from "../src/core/shortcuts";
+import type { HistoryItem, Settings, SettingsApi } from "../src/settings/api";
+import { createSettingsView, type SettingsView } from "../src/settings/settingsView";
+
+const DEFAULTS: Settings = {
+  model: { provider: "openrouter", model: "anthropic/claude-haiku-5.5" },
+  appearance: "pill",
+  defaultView: "pill",
+  micOn: true,
+  confirmRisky: true,
+  confirmAll: false,
+  pauseOnInput: true,
+  privateMode: false,
+  keepHistory: true,
+  mcpEnabled: false,
+  shortcuts: {},
+  showShortcutHints: true,
+};
+
+class FakeApi implements SettingsApi {
+  settings: Settings = structuredClone(DEFAULTS);
+  saved: Settings[] = [];
+  rejectWith: string | null = null;
+  entries: HistoryItem[] = [];
+  keyFound = true;
+  async load() {
+    return structuredClone(this.settings);
+  }
+  async save(settings: Settings) {
+    if (this.rejectWith !== null) throw new Error(this.rejectWith);
+    this.saved.push(settings);
+    this.settings = structuredClone(settings);
+  }
+  async bindings() {
+    return { ...defaultBindings("mac"), ...this.settings.shortcuts };
+  }
+  platform() {
+    return "mac" as const;
+  }
+  async history() {
+    return this.entries;
+  }
+  async clearHistory() {
+    this.entries = [];
+  }
+  storedKeys: [string, string][] = [];
+  async storeKey(variable: string, key: string) {
+    this.storedKeys.push([variable, key]);
+    this.keyFound = true;
+  }
+  async keyStatus() {
+    return { variable: "OPENROUTER_API_KEY", found: this.keyFound };
+  }
+}
+
+let root: HTMLElement;
+let api: FakeApi;
+let view: SettingsView;
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const open = async (pane: string) => {
+  view = await createSettingsView(root, api, pane);
+  await flush();
+};
+const text = () => root.textContent ?? "";
+const byLabel = <T extends HTMLElement>(label: string): T => {
+  const found = [...root.querySelectorAll("label")].find((l) => l.textContent?.trim().startsWith(label));
+  const control = found?.querySelector("input, select") ?? null;
+  if (control === null) throw new Error(`no control labelled ${label}`);
+  return control as T;
+};
+const button = (name: string): HTMLButtonElement => {
+  const found = [...root.querySelectorAll("button")].find((b) => b.textContent?.trim() === name);
+  if (found === undefined) throw new Error(`no button ${name}`);
+  return found;
+};
+const change = (input: HTMLInputElement, value: string | boolean) => {
+  if (typeof value === "boolean") input.checked = value;
+  else input.value = value;
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+};
+
+beforeEach(() => {
+  document.body.innerHTML = '<main id="root"></main>';
+  root = document.getElementById("root") as HTMLElement;
+  api = new FakeApi();
+});
+
+describe("navigation", () => {
+  it("lists every pane and marks the open one", async () => {
+    await open("models");
+    const items = [...root.querySelectorAll("nav button")].map((b) => b.textContent);
+    expect(items).toEqual(["Models", "Appearance", "Shortcuts", "Privacy and safety", "History"]);
+    expect(root.querySelector("nav [aria-current=page]")?.textContent).toBe("Models");
+  });
+
+  it("switches pane from the list", async () => {
+    await open("models");
+    button("History").click();
+    await flush();
+    expect(root.querySelector("h1")?.textContent).toBe("History");
+  });
+
+  it("can be told to show a pane", async () => {
+    await open("models");
+    await view.show("shortcuts");
+    expect(root.querySelector("h1")?.textContent).toBe("Shortcuts");
+  });
+
+  it("falls back to Models for an unknown pane", async () => {
+    await open("nonsense");
+    expect(root.querySelector("h1")?.textContent).toBe("Models");
+  });
+});
+
+describe("models", () => {
+  it("shows the model in the short form", async () => {
+    await open("models");
+    expect(byLabel<HTMLInputElement>("Model").value).toBe("openrouter/anthropic/claude-haiku-5.5");
+  });
+
+  it("saves a valid model", async () => {
+    await open("models");
+    change(byLabel("Model"), "anthropic/claude-sonnet-5-5");
+    button("Save").click();
+    await flush();
+    expect(api.saved.at(-1)?.model).toEqual({ provider: "anthropic", model: "claude-sonnet-5-5" });
+  });
+
+  it("refuses an unknown provider and says why", async () => {
+    await open("models");
+    change(byLabel("Model"), "acme/x");
+    button("Save").click();
+    await flush();
+    expect(api.saved).toEqual([]);
+    expect(root.querySelector("[role=alert]")?.textContent).toBe('Unknown provider "acme"');
+  });
+
+  it("says when the key variable is set, without showing it", async () => {
+    await open("models");
+    expect(text()).toContain("OPENROUTER_API_KEY is set");
+  });
+
+  it("says how to set a missing key", async () => {
+    api.keyFound = false;
+    await open("models");
+    expect(text()).toContain("OPENROUTER_API_KEY is not set");
+  });
+});
+
+describe("api key", () => {
+  it("stores a pasted key in the keychain under the provider's variable", async () => {
+    api.keyFound = false;
+    await open("models");
+    change(byLabel("API key"), "  sk-or-test  ");
+    button("Save key").click();
+    await flush();
+    expect(api.storedKeys).toEqual([["OPENROUTER_API_KEY", "sk-or-test"]]);
+  });
+
+  it("clears the field and says it is stored", async () => {
+    api.keyFound = false;
+    await open("models");
+    change(byLabel("API key"), "sk-or-test");
+    button("Save key").click();
+    await flush();
+    expect(byLabel<HTMLInputElement>("API key").value).toBe("");
+    expect(text()).toContain("OPENROUTER_API_KEY is set");
+  });
+
+  it("does not store an empty key", async () => {
+    await open("models");
+    button("Save key").click();
+    await flush();
+    expect(api.storedKeys).toEqual([]);
+  });
+
+  it("hides what is typed", async () => {
+    await open("models");
+    expect(byLabel<HTMLInputElement>("API key").type).toBe("password");
+  });
+});
+
+describe("appearance", () => {
+  it("offers the three styles with the top pill chosen", async () => {
+    await open("appearance");
+    expect(byLabel<HTMLInputElement>("Top pill").checked).toBe(true);
+    expect(byLabel<HTMLInputElement>("Menu bar popover").checked).toBe(false);
+    expect(byLabel<HTMLInputElement>("Mascot").checked).toBe(false);
+  });
+
+  it("saves the chosen style at once", async () => {
+    await open("appearance");
+    change(byLabel("Mascot"), true);
+    await flush();
+    expect(api.saved.at(-1)?.appearance).toBe("mascot");
+  });
+
+  it("opens tasks in the pill unless you choose the panel", async () => {
+    await open("appearance");
+    expect(byLabel<HTMLInputElement>("Pill").checked).toBe(true);
+    change(byLabel("Panel"), true);
+    await flush();
+    expect(api.saved.at(-1)?.defaultView).toBe("panel");
+  });
+});
+
+describe("shortcuts", () => {
+  const recorder = (action: string): HTMLButtonElement => {
+    const found = root.querySelector<HTMLButtonElement>(`button[data-action=${action}]`);
+    if (found === null) throw new Error(`no recorder for ${action}`);
+    return found;
+  };
+  const press = (target: HTMLElement, code: string, mods: { meta?: boolean; ctrl?: boolean } = {}) =>
+    target.dispatchEvent(new KeyboardEvent("keydown", { code, metaKey: mods.meta === true, ctrlKey: mods.ctrl === true, bubbles: true }));
+  const record = async (action: string, code: string, mods: { meta?: boolean; ctrl?: boolean } = {}) => {
+    recorder(action).click();
+    press(recorder(action), code, mods);
+    await flush();
+  };
+
+  it("lists each action with its keys as this system writes them", async () => {
+    await open("shortcuts");
+    expect(recorder("toggle").textContent).toBe("⌥Space");
+    expect(recorder("pause").textContent).toBe("⌘P");
+  });
+
+  it("separates the keys that work anywhere from the ones that work in the panel", async () => {
+    await open("shortcuts");
+    const headings = [...root.querySelectorAll("h3")].map((h) => h.textContent);
+    expect(headings).toEqual(["Anywhere", "In the panel"]);
+  });
+
+  it("says Esc twice stops, and that it cannot be changed", async () => {
+    await open("shortcuts");
+    expect(text()).toContain("Stop: Esc Esc");
+  });
+
+  it("records the next keys pressed and saves them", async () => {
+    await open("shortcuts");
+    recorder("pause").click();
+    expect(recorder("pause").textContent).toBe("Press keys…");
+    press(recorder("pause"), "KeyK", { meta: true });
+    await flush();
+    expect(api.saved.at(-1)?.shortcuts).toEqual({ pause: "Cmd+K" });
+    expect(recorder("pause").textContent).toBe("⌘K");
+  });
+
+  it("waits while only a modifier is down", async () => {
+    await open("shortcuts");
+    await record("pause", "MetaLeft", { meta: true });
+    expect(api.saved).toEqual([]);
+    expect(recorder("pause").textContent).toBe("Press keys…");
+  });
+
+  it("cancels on Esc and keeps the keys it had", async () => {
+    await open("shortcuts");
+    await record("pause", "Escape");
+    expect(api.saved).toEqual([]);
+    expect(recorder("pause").textContent).toBe("⌘P");
+  });
+
+  it("shows why a change was refused", async () => {
+    await open("shortcuts");
+    await record("mic", "KeyP", { meta: true });
+    expect(root.querySelector("[role=alert]")?.textContent).toBe("⌘P is used by Pause or resume and Microphone");
+    expect(api.saved).toEqual([]);
+    expect(recorder("mic").textContent).toBe("⌘D");
+  });
+
+  it("refuses an open shortcut without a modifier, which would take that key from every app", async () => {
+    await open("shortcuts");
+    await record("toggle", "KeyK");
+    expect(root.querySelector("[role=alert]")?.textContent).toBe("The open shortcut needs Ctrl, ⌥, ⇧ or ⌘ with the key.");
+    expect(api.saved).toEqual([]);
+  });
+
+  it("ignores keys pressed before the shortcut is clicked", async () => {
+    await open("shortcuts");
+    press(recorder("pause"), "KeyK", { meta: true });
+    await flush();
+    expect(api.saved).toEqual([]);
+  });
+
+  it("stops recording once a shortcut is cancelled", async () => {
+    await open("shortcuts");
+    await record("pause", "Escape");
+    press(recorder("pause"), "KeyK", { meta: true });
+    await flush();
+    expect(api.saved).toEqual([]);
+  });
+
+  it("lets a panel shortcut be a single key, since it works only in the panel", async () => {
+    await open("shortcuts");
+    await record("pause", "KeyK");
+    expect(api.saved.at(-1)?.shortcuts).toEqual({ pause: "K" });
+  });
+
+  it("puts a changed shortcut back to its default", async () => {
+    api.settings.shortcuts = { pause: "Cmd+K" };
+    await open("shortcuts");
+    button("Reset").click();
+    await flush();
+    expect(api.saved.at(-1)?.shortcuts).toEqual({});
+    expect(recorder("pause").textContent).toBe("⌘P");
+  });
+
+  it("offers Reset only for a changed shortcut", async () => {
+    await open("shortcuts");
+    expect([...root.querySelectorAll("button")].some((b) => b.textContent === "Reset")).toBe(false);
+  });
+
+  it("shows shortcuts on the overlay's buttons until switched off", async () => {
+    await open("shortcuts");
+    const box = byLabel<HTMLInputElement>("Show shortcuts on buttons");
+    expect(box.checked).toBe(true);
+    change(box, false);
+    await flush();
+    expect(api.saved.at(-1)?.showShortcutHints).toBe(false);
+  });
+});
+
+describe("privacy and safety", () => {
+  it("asks before risky steps by default", async () => {
+    await open("privacy");
+    expect(byLabel<HTMLInputElement>("Ask before sending, deleting or paying").checked).toBe(true);
+  });
+
+  it("asks before every step only when chosen", async () => {
+    await open("privacy");
+    const every = byLabel<HTMLInputElement>("Ask before every click or keystroke");
+    expect(every.checked).toBe(false);
+    change(every, true);
+    await flush();
+    expect(api.saved.at(-1)).toMatchObject({ confirmAll: true });
+  });
+
+  it("pauses for your own mouse and keyboard unless turned off", async () => {
+    await open("privacy");
+    const pause = byLabel<HTMLInputElement>("Pause when I use the mouse or keyboard");
+    expect(pause.checked).toBe(true);
+    change(pause, false);
+    await flush();
+    expect(api.saved.at(-1)).toMatchObject({ pauseOnInput: false });
+  });
+
+  it("says that spotting risky steps is best effort", async () => {
+    await open("privacy");
+    expect(root.textContent).toContain("best effort");
+  });
+
+  it("saves each switch at once", async () => {
+    await open("privacy");
+    change(byLabel("Private mode"), true);
+    await flush();
+    change(byLabel("Let other agents use openSkydive (MCP)"), true);
+    await flush();
+    expect(api.saved.at(-1)).toMatchObject({ privateMode: true, mcpEnabled: true });
+  });
+});
+
+describe("history", () => {
+  it("says when there is nothing yet", async () => {
+    await open("history");
+    expect(text()).toContain("No tasks yet");
+  });
+
+  it("lists what was asked and how it ended", async () => {
+    api.entries = [
+      { atMs: 1, request: "Export this report", mode: "act", outcome: "done", summary: "Saved it", steps: 4 },
+    ];
+    await open("history");
+    const row = root.querySelector("[data-part=history] li")?.textContent ?? "";
+    expect(row).toContain("Export this report");
+    expect(row).toContain("Saved it");
+  });
+
+  it("clears the list", async () => {
+    api.entries = [{ atMs: 1, request: "x", mode: "act", outcome: "done", summary: "", steps: 0 }];
+    await open("history");
+    button("Clear history").click();
+    await flush();
+    expect(text()).toContain("No tasks yet");
+  });
+});
+

@@ -1,0 +1,493 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { initialState, reduce, type OverlayInput, type OverlayState } from "../src/core/overlayState";
+import { defaultBindings, keyLabels, NO_KEY_LABELS, type KeyLabels } from "../src/core/shortcuts";
+import { createView, type Intent } from "../src/ui/view";
+
+let root: HTMLElement;
+let intents: Intent[];
+let show: (state: OverlayState) => void;
+
+const state = (inputs: OverlayInput[]): OverlayState => inputs.reduce(reduce, initialState());
+const started: OverlayInput[] = [
+  { type: "ui/open" },
+  { type: "ui/submit", task: "t1", text: "Export this report", at: 0 },
+];
+const text = (selector: string): string => root.querySelector(selector)?.textContent?.trim() ?? "";
+const button = (name: string): HTMLButtonElement => {
+  const found = [...root.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === name || b.getAttribute("aria-label") === name,
+  );
+  if (found === undefined) throw new Error(`no button named ${name}`);
+  return found;
+};
+
+beforeEach(() => {
+  document.body.innerHTML = '<div id="root"></div>';
+  root = document.getElementById("root") as HTMLElement;
+  intents = [];
+  show = createView(root, (intent) => intents.push(intent), () => NO_KEY_LABELS);
+});
+
+describe("idle", () => {
+  it("draws nothing but marks the phase", () => {
+    show(initialState());
+    expect(root.dataset["phase"]).toBe("idle");
+    expect(root.querySelector("[data-part]")).toBeNull();
+  });
+});
+
+describe("prompt", () => {
+  beforeEach(() => show(state([{ type: "ui/open" }])));
+
+  it("invites speech or typing while the mic is on", () => {
+    expect(root.querySelector("input")?.placeholder).toBe("Say or type what to do");
+  });
+
+  it("says the mic is off when it is", () => {
+    show(state([{ type: "ui/open" }, { type: "ui/toggleMic" }]));
+    expect(root.querySelector("input")?.placeholder).toBe("Type what to do (mic is off)");
+  });
+
+  it("submits the typed text on Enter", () => {
+    const input = root.querySelector("input") as HTMLInputElement;
+    input.value = "Export this report";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(intents).toEqual([{ type: "submit", text: "Export this report" }]);
+  });
+
+  it("submits the typed text from the Run button", () => {
+    (root.querySelector("input") as HTMLInputElement).value = "Sort it";
+    button("Run").click();
+    expect(intents).toEqual([{ type: "submit", text: "Sort it" }]);
+  });
+
+  it("closes on Escape", () => {
+    root.querySelector("input")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(intents).toEqual([{ type: "close" }]);
+  });
+
+  it("toggles the mic from its button and reports whether it is on", () => {
+    expect(button("Microphone").getAttribute("aria-pressed")).toBe("true");
+    button("Microphone").click();
+    expect(intents).toEqual([{ type: "toggleMic" }]);
+  });
+
+  it("marks the current mode and offers the others", () => {
+    expect(button("Act").getAttribute("aria-pressed")).toBe("true");
+    button("Guide").click();
+    expect(intents).toEqual([{ type: "setMode", mode: "guide" }]);
+  });
+
+  it.each([
+    ["act", "It clicks and types for you."],
+    ["dry", "It plans every step and shows them, but touches nothing."],
+    ["guide", "It points at where to click, and you do the clicking."],
+  ] as const)("explains %s mode under the mode buttons", (mode, hint) => {
+    show(state([{ type: "ui/open" }, { type: "ui/setMode", mode }]));
+    expect(text("[data-part=mode-hint]")).toBe(hint);
+  });
+
+  it("shows heard words in the input", () => {
+    show(state([{ type: "ui/open" }, { type: "heard", task: "", text: "export this", final: false }]));
+    expect((root.querySelector("input") as HTMLInputElement).value).toBe("export this");
+  });
+
+  it("keeps what was typed when an unrelated update arrives", () => {
+    const input = root.querySelector("input") as HTMLInputElement;
+    input.value = "half typed";
+    show(state([{ type: "ui/open" }, { type: "ui/toggleMic" }]));
+    expect((root.querySelector("input") as HTMLInputElement).value).toBe("half typed");
+  });
+});
+
+describe("running", () => {
+  it("shows Thinking with a way to stop", () => {
+    show(state(started));
+    expect(text("[data-part=title]")).toBe("Thinking");
+    button("Stop").click();
+    expect(intents).toEqual([{ type: "stop" }]);
+  });
+
+  it("shows the step, its number and the time", () => {
+    show(
+      state([
+        ...started,
+        { type: "step", task: "t1", n: 2, title: "Clicking Export", dry: false },
+        { type: "ui/tick", at: 3_000 },
+      ]),
+    );
+    expect(text("[data-part=title]")).toBe("Clicking Export");
+    expect(text("[data-part=meta]")).toBe("step 2 · 0:03");
+  });
+
+  it("offers Pause while working", () => {
+    show(state([...started, { type: "step", task: "t1", n: 1, title: "Clicking Export", dry: false }]));
+    button("Pause").click();
+    expect(intents).toEqual([{ type: "pause" }]);
+  });
+
+  it("tags a dry-run step", () => {
+    show(state([...started, { type: "step", task: "t1", n: 1, title: "Would click Export", dry: true }]));
+    expect(text("[data-part=tag]")).toBe("Dry run");
+  });
+
+  it("has no dry-run tag on a real step", () => {
+    show(state([...started, { type: "step", task: "t1", n: 1, title: "Clicking Export", dry: false }]));
+    expect(root.querySelector("[data-part=tag]")).toBeNull();
+  });
+
+  it("shows a title as text, never as markup", () => {
+    show(state([...started, { type: "step", task: "t1", n: 1, title: "<img src=x onerror=alert(1)>", dry: false }]));
+    expect(root.querySelector("img")).toBeNull();
+    expect(text("[data-part=title]")).toBe("<img src=x onerror=alert(1)>");
+  });
+
+  it("never lists the steps in the pill", () => {
+    show(state([...started, { type: "step", task: "t1", n: 1, title: "Reading the window", dry: false }]));
+    expect(root.querySelector("[data-part=steps]")).toBeNull();
+  });
+
+  it("opens the panel from its Expand button", () => {
+    show(state([...started, { type: "step", task: "t1", n: 1, title: "Reading the window", dry: false }]));
+    button("Expand").click();
+    expect(intents).toEqual([{ type: "open" }]);
+  });
+
+  it("keeps the full title for hovering when it is cut short", () => {
+    const long = "Opening the Export dialog in the Ledger app, then choosing PDF and the Q3 range";
+    show(state([...started, { type: "step", task: "t1", n: 1, title: long, dry: false }]));
+    expect(root.querySelector("[data-part=title]")?.getAttribute("title")).toBe(long);
+  });
+});
+
+describe("a steady pill, so it does not flicker", () => {
+  const step = (n: number, title: string): OverlayInput => ({ type: "step", task: "t1", n, title, dry: false });
+
+  it("keeps the same pill while the clock ticks", () => {
+    show(state([...started, step(1, "Reading the window")]));
+    const pill = root.querySelector("[data-part=pill]");
+    const title = root.querySelector("[data-part=title]");
+    show(state([...started, step(1, "Reading the window"), { type: "ui/tick", at: 1_000 }]));
+    expect(root.querySelector("[data-part=pill]")).toBe(pill);
+    expect(root.querySelector("[data-part=title]")).toBe(title);
+  });
+
+  it("keeps the same pill from thinking to working to done", () => {
+    show(state(started));
+    const pill = root.querySelector("[data-part=pill]");
+    show(state([...started, step(1, "Reading the window")]));
+    expect(root.querySelector("[data-part=pill]")).toBe(pill);
+    show(state([...started, step(1, "Reading the window"), { type: "done", task: "t1", summary: "Saved", steps: 1 }]));
+    expect(root.querySelector("[data-part=pill]")).toBe(pill);
+  });
+
+  it("changes only the time when the clock ticks", () => {
+    show(state([...started, step(1, "Reading the window")]));
+    const seen: string[] = [];
+    const watcher = new MutationObserver((records) => records.forEach((r) => seen.push((r.target as Element).nodeName ?? "")));
+    watcher.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
+    show(state([...started, step(1, "Reading the window"), { type: "ui/tick", at: 1_000 }]));
+    const changes = watcher.takeRecords();
+    watcher.disconnect();
+    expect(changes.length).toBeGreaterThan(0);
+    for (const change of changes) {
+      const host = change.target.nodeType === Node.TEXT_NODE ? change.target.parentElement : (change.target as Element);
+      expect(host?.getAttribute("data-part")).toBe("meta");
+    }
+  });
+
+  it("shows the first line of a long answer in the pill", () => {
+    show(state([...started, { type: "done", task: "t1", summary: "Saved the report.\nIt is on the Desktop.", steps: 1 }]));
+    expect(text("[data-part=title]")).toBe("Saved the report.");
+  });
+});
+
+describe("the panel", () => {
+  const step = (n: number, title: string): OverlayInput => ({ type: "step", task: "t1", n, title, dry: false });
+  const opened = (inputs: OverlayInput[]): OverlayState => state([...inputs, { type: "ui/open" }]);
+  const rows = (): string[] => [...root.querySelectorAll("[data-part=steps] li")].map((li) => li.textContent?.trim() ?? "");
+
+  it("lists every step so far and marks the current one", () => {
+    show(opened([...started, step(1, "Reading the window"), step(2, "Clicking Export")]));
+    expect(rows()).toEqual(["Reading the window", "Clicking Export"]);
+    expect(root.querySelector("[data-part=steps] li:last-child")?.getAttribute("aria-current")).toBe("step");
+  });
+
+  it("adds a row for a new step without redrawing the earlier ones", () => {
+    show(opened([...started, step(1, "Reading the window")]));
+    const first = root.querySelector("[data-part=steps] li");
+    show(opened([...started, step(1, "Reading the window"), step(2, "Clicking Export")]));
+    expect(root.querySelector("[data-part=steps] li")).toBe(first);
+  });
+
+  it("names what was asked, with the time and a way to stop", () => {
+    show(opened([...started, step(1, "Reading the window"), { type: "ui/tick", at: 65_000 }]));
+    expect(text("[data-part=request]")).toBe("Export this report");
+    expect(text("[data-part=elapsed]")).toBe("1:05");
+    button("Stop").click();
+    expect(intents).toContainEqual({ type: "stop" });
+  });
+
+  it("shows the whole answer, every line of it", () => {
+    show(opened([...started, { type: "done", task: "t1", summary: "Saved the report.\nIt is on the Desktop.", steps: 1 }]));
+    expect(root.querySelector("[data-part=answer]")?.textContent).toBe("Saved the report.\nIt is on the Desktop.");
+  });
+
+  it("sends a follow-up typed under the answer", () => {
+    show(opened([...started, { type: "done", task: "t1", summary: "Saved", steps: 1 }]));
+    const input = root.querySelector("input") as HTMLInputElement;
+    expect(input.placeholder).toBe("Follow up");
+    input.value = "Now email it";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(intents).toEqual([{ type: "submit", text: "Now email it" }]);
+  });
+
+  it("keeps the input, and what was typed in it, while the task runs on", () => {
+    show(opened([...started, step(1, "Reading the window")]));
+    const input = root.querySelector("input") as HTMLInputElement;
+    show(opened([...started, step(1, "Reading the window"), step(2, "Clicking Export")]));
+    expect(root.querySelector("input")).toBe(input);
+  });
+
+  it("does not take a new request while a task runs", () => {
+    show(opened([...started, step(1, "Reading the window")]));
+    expect((root.querySelector("input") as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it("shows the earlier turns of the conversation", () => {
+    const followed: OverlayInput[] = [
+      ...started,
+      { type: "done", task: "t1", summary: "Saved it", steps: 1 },
+      { type: "ui/open" },
+      { type: "ui/submit", task: "t2", text: "Now email it", at: 1 },
+    ];
+    show(opened(followed));
+    const turns = [...root.querySelectorAll("[data-part=turns] li")].map((li) => li.textContent);
+    expect(turns).toEqual(["Export this reportSaved it"]);
+    expect(text("[data-part=request]")).toBe("Now email it");
+  });
+
+  it("asks a question with the action's name on its button", () => {
+    show(opened([...started, { type: "confirm", task: "t1", id: "c1", question: "Send this reply to Mara?", allow: "Send" }]));
+    expect(text("[data-part=question]")).toBe("Send this reply to Mara?");
+    button("Send").click();
+    expect(intents).toEqual([{ type: "answer", allow: true }]);
+  });
+
+  it("offers only Dismiss once the task is done", () => {
+    show(opened([...started, { type: "done", task: "t1", summary: "Saved it", steps: 1 }]));
+    const result = [...root.querySelectorAll(".result button")].map((b) => b.getAttribute("aria-label") ?? b.textContent);
+    expect(result).toEqual(["Dismiss"]);
+  });
+
+  it("makes the allow button the primary one", () => {
+    show(opened([...started, { type: "confirm", task: "t1", id: "c1", question: "Send?", allow: "Send" }]));
+    expect(button("Send").classList.contains("primary")).toBe(true);
+    expect(button("Skip").classList.contains("primary")).toBe(false);
+  });
+
+  it("shows a failure in full with Retry", () => {
+    show(opened([...started, { type: "failed", task: "t1", reason: "Couldn't find Export", detail: "nothing changed" }]));
+    expect(text("[data-part=answer]")).toBe("Couldn't find Export");
+    expect(text("[data-part=detail]")).toBe("nothing changed");
+    button("Retry").click();
+    expect(intents).toEqual([{ type: "retry" }]);
+  });
+
+  it("collapses to the pill from its button and on Escape", () => {
+    show(opened([...started, step(1, "Reading the window")]));
+    button("Collapse").click();
+    root.querySelector("input")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(intents).toEqual([{ type: "close" }, { type: "close" }]);
+  });
+
+  it("goes back to the very same pill when collapsed", () => {
+    show(state([...started, step(1, "Reading the window")]));
+    const pill = root.querySelector("[data-part=pill]");
+    show(opened([...started, step(1, "Reading the window")]));
+    expect(root.querySelector("[data-part=pill]")).toBeNull();
+    show(state([...started, step(1, "Reading the window"), { type: "ui/open" }, { type: "ui/close" }]));
+    expect(root.querySelector("[data-part=pill]")).toBe(pill);
+  });
+});
+
+describe("your move", () => {
+  const working: OverlayInput[] = [...started, { type: "step", task: "t1", n: 1, title: "Typing the reply", dry: false }];
+
+  it("shows why it paused, with Resume and Stop", () => {
+    show(state([...working, { type: "paused", task: "t1", reason: "You are using the window the agent needs", resumable: true }]));
+    expect(text("[data-part=title]")).toBe("You are using the window the agent needs");
+    button("Resume").click();
+    button("Stop").click();
+    expect(intents).toEqual([{ type: "resume" }, { type: "stop" }]);
+  });
+
+  it("offers only Stop while the agent waits for you to let go of the mouse, since Resume could not end that wait", () => {
+    const waiting: OverlayInput = { type: "paused", task: "t1", reason: "Waiting until you stop using the mouse and keyboard", resumable: false };
+    show(state([...working, waiting]));
+    expect(text("[data-part=title]")).toBe("Waiting until you stop using the mouse and keyboard");
+    expect(() => button("Resume")).toThrow();
+    show(state([...working, waiting, { type: "ui/open" }]));
+    expect(() => button("Resume")).toThrow();
+    expect(() => button("Stop")).not.toThrow();
+  });
+
+  it("asks the question and names the action on its button", () => {
+    show(state([...working, { type: "confirm", task: "t1", id: "c1", question: "Send this reply to Mara?", allow: "Send" }]));
+    expect(text("[data-part=title]")).toBe("Send this reply to Mara?");
+    button("Send").click();
+    button("Skip").click();
+    expect(intents).toEqual([
+      { type: "answer", allow: true },
+      { type: "answer", allow: false },
+    ]);
+  });
+
+  it("says what was undone", () => {
+    show(state([...working, { type: "undone", task: "t1", summary: "Moved 3 files back to Downloads" }]));
+    expect(text("[data-part=title]")).toBe("Moved 3 files back to Downloads");
+  });
+});
+
+describe("guide", () => {
+  const mark = (n: number, title: string): OverlayInput => ({
+    type: "guide", task: "t1", n, total: 2, title, shape: "circle", x: 1088, y: 295, w: 116, h: 56, label: `${n} · Click here`,
+  });
+  const guiding: OverlayInput[] = [...started, mark(1, "Click Export, top right"), mark(2, "Then choose PDF")];
+
+  it("names the pointer and where it is in the sequence", () => {
+    show(state(guiding));
+    expect(text("[data-part=title]")).toBe("Click Export, top right");
+    expect(text("[data-part=meta]")).toBe("Guide · 1 of 2");
+  });
+
+  it("offers Next, then Done on the last pointer", () => {
+    show(state(guiding));
+    button("Next").click();
+    show(state([...guiding, { type: "ui/guideNext" }]));
+    button("Done").click();
+    expect(intents).toEqual([{ type: "guideNext" }, { type: "guideNext" }]);
+  });
+});
+
+describe("guide steps from a live agent, whose count is not known", () => {
+  const live = (n: number, title: string): OverlayInput => ({
+    type: "guide", task: "t1", n, total: 0, title, shape: "none", x: 0, y: 0, w: 0, h: 0, label: title,
+  });
+
+  it("numbers the step without a total", () => {
+    show(state([...started, live(1, "Click Export, top right")]));
+    expect(text("[data-part=meta]")).toBe("Guide · step 1");
+  });
+
+  it("offers Next while the agent may add more steps", () => {
+    show(state([...started, live(1, "Click Export")]));
+    expect(() => button("Next")).not.toThrow();
+  });
+
+  it("offers Done on the last step once the agent has finished", () => {
+    show(state([...started, live(1, "Click Export"), { type: "done", task: "t1", summary: "That's it", steps: 0 }]));
+    expect(() => button("Done")).not.toThrow();
+  });
+});
+
+describe("finished", () => {
+  it("shows the result with Follow up and a way to dismiss", () => {
+    show(state([...started, { type: "done", task: "t1", summary: "Saved Q3-revenue.pdf to Desktop", steps: 4 }]));
+    expect(text("[data-part=title]")).toBe("Saved Q3-revenue.pdf to Desktop");
+    button("Follow up").click();
+    button("Dismiss").click();
+    expect(intents).toEqual([{ type: "open" }, { type: "dismiss" }]);
+  });
+
+  it("shows why it failed and what state things are in", () => {
+    show(state([...started, { type: "failed", task: "t1", reason: "Couldn't find Export in Ledger", detail: "nothing changed" }]));
+    expect(text("[data-part=title]")).toBe("Couldn't find Export in Ledger");
+    expect(text("[data-part=meta]")).toBe("nothing changed");
+    button("Retry").click();
+    expect(intents).toEqual([{ type: "retry" }]);
+  });
+});
+
+describe("shortcut hints", () => {
+  const MAC = keyLabels(defaultBindings("mac"), "mac");
+  let labels: KeyLabels;
+  const step: OverlayInput = { type: "step", task: "t1", n: 1, title: "Clicking Export", dry: false };
+  const working = state([...started, step]);
+  const opened = (inputs: OverlayInput[]): OverlayState => state([...inputs, { type: "ui/open" }]);
+  /** The key cap on the button whose visible label (or accessible name) is `name`. */
+  const hint = (name: string): string => {
+    const found = [...root.querySelectorAll("button")].find(
+      (b) => b.firstChild?.textContent?.trim() === name || b.getAttribute("aria-label") === name,
+    );
+    if (found === undefined) throw new Error(`no button named ${name}`);
+    return found.querySelector("kbd")?.textContent ?? "";
+  };
+
+  beforeEach(() => {
+    labels = MAC;
+    show = createView(root, (intent) => intents.push(intent), () => labels);
+  });
+
+  it("shows only the keys that work from any app on the pill, which never has the keyboard", () => {
+    show(working);
+    expect(hint("Expand")).toBe("⌥Space");
+    expect(hint("Stop")).toBe("Esc Esc");
+    expect(hint("Pause")).toBe("");
+  });
+
+  it("shows every key on the focused panel", () => {
+    show(opened([...started, step]));
+    expect(hint("Pause")).toBe("⌘P");
+    expect(hint("Stop")).toBe("Esc Esc");
+    expect(hint("Collapse")).toBe("⌥Space");
+  });
+
+  it("shows the mode and microphone keys while the panel takes a request", () => {
+    show(state([{ type: "ui/open" }]));
+    expect([hint("Act"), hint("Dry run"), hint("Guide")]).toEqual(["⌘1", "⌘2", "⌘3"]);
+    expect(hint("Microphone")).toBe("⌘D");
+  });
+
+  it("shows the keys that answer a question", () => {
+    show(opened([...started, { type: "confirm", task: "t1", id: "c1", question: "Send?", allow: "Send" }]));
+    expect(hint("Send")).toBe("⌘↩");
+    expect(hint("Skip")).toBe("⌘⌫");
+  });
+
+  it("shows the run-again key after a failure", () => {
+    show(opened([...started, { type: "failed", task: "t1", reason: "no", detail: "" }]));
+    expect(hint("Retry")).toBe("⌘R");
+  });
+
+  it("opens History and Settings from the panel head, with their keys", () => {
+    show(state([{ type: "ui/open" }]));
+    expect(hint("History")).toBe("⌘Y");
+    expect(hint("Settings")).toBe("⌘,");
+    for (const name of ["History", "Settings"]) {
+      [...root.querySelectorAll("button")].find((b) => b.firstChild?.textContent === name)?.click();
+    }
+    expect(intents).toEqual([
+      { type: "openPane", pane: "history" },
+      { type: "openPane", pane: "models" },
+    ]);
+  });
+
+  it("draws no key caps when hints are switched off", () => {
+    labels = NO_KEY_LABELS;
+    show(opened([...started, step]));
+    expect(root.querySelector("kbd")).toBeNull();
+  });
+
+  it("redraws the key caps when the bindings change", () => {
+    show(opened([...started, step]));
+    labels = { ...MAC, pause: "⌘K" };
+    show(opened([...started, step, { type: "ui/tick", at: 1_000 }]));
+    expect(hint("Pause")).toBe("⌘K");
+  });
+
+  it("keeps a key cap out of the button's accessible name", () => {
+    show(opened([...started, step]));
+    expect(root.querySelector("kbd")?.getAttribute("aria-hidden")).toBe("true");
+  });
+});
