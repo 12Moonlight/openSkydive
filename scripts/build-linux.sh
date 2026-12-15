@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Builds openSkydive for Linux: a .deb package and an AppImage.
+# Builds openSkydive for Linux: a .deb package and an AppImage. Both include the agent's runtime
+# (scripts/bundle-runtime.sh), so the app runs without a checkout.
 # Usage: scripts/build-linux.sh [--install]
 #   --install  also installs the .deb with apt (asks for your password)
-# Needs Rust, Node.js and the packages in scripts/linux-packages.txt.
+# Needs uv, Rust, Node.js, a desktop session for the final check, and the packages in scripts/linux-packages.txt.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$HOME/.local/opt/node/bin:$HOME/.local/bin:$PATH"
@@ -27,11 +28,36 @@ for arg in "$@"; do
 done
 
 [ -d node_modules ] || npm ci
-npx tauri build --bundles deb,appimage
+"$ROOT/scripts/bundle-runtime.sh"
+
+# The agent's AT-SPI driver is staged for the desktop Python that computer-use picks, so the .deb asks for that version.
+desktop_python="$(build/runtime/bin/python3 -B -s -E -c '
+import subprocess
+from computer_use.paths import linux_python
+version = "import sys; print(*sys.version_info[:2], sep=\".\")"
+print(subprocess.run([linux_python(), "-I", "-S", "-c", version], check=True, capture_output=True, text=True).stdout)')"
+major="${desktop_python%.*}"
+minor="${desktop_python#*.}"
+depends="\"python3 (>= $major.$minor)\", \"python3 (<< $major.$((minor + 1)))\""
+for package in python3-gi gir1.2-atspi-2.0 at-spi2-core libx11-6 libxkbcommon0; do
+  depends="$depends, \"$package\""
+done
+npx tauri build --bundles deb,appimage --config src-tauri/tauri.runtime.conf.json \
+  --config "{\"bundle\": {\"linux\": {\"deb\": {\"depends\": [$depends]}}}}"
 
 out="src-tauri/target/release/bundle"
 deb="$(ls -t "$out"/deb/*.deb | head -n 1)"
 appimage="$(ls -t "$out"/appimage/*.AppImage | head -n 1)"
+
+# Checks the copy of the runtime inside each package, which is what an installed app runs.
+unpacked="$(mktemp -d)"
+trap 'rm -rf "$unpacked"' EXIT
+dpkg-deb -x "$deb" "$unpacked/deb"
+(cd "$unpacked" && "$ROOT/$appimage" --appimage-extract >/dev/null)
+for bridge in "$unpacked"/deb/usr/lib/*/bridge "$unpacked"/squashfs-root/usr/lib/*/bridge; do
+  PYTHONPATH="$bridge" "$bridge/runtime/bin/python3" -B -s "$ROOT/scripts/check_runtime.py" ||
+    { echo "The packaged copy of the agent runtime in $bridge is incomplete." >&2; exit 1; }
+done
 echo
 echo "Package:  $ROOT/$deb"
 echo "AppImage: $ROOT/$appimage"

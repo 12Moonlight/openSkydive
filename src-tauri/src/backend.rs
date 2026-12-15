@@ -79,6 +79,7 @@ impl Invocation {
 
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
+        crate::appimage::use_host_environment(&mut command);
         command
             .args(&self.args)
             .current_dir(&self.cwd)

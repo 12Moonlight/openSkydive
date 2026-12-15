@@ -1,6 +1,6 @@
 # Builds the installers: a DMG on macOS, a setup .exe on Windows, and a .deb and an AppImage on Linux.
-# Download them from the run's artifacts. A v* tag also publishes the DMG and the .exe as a GitHub Release,
-# under the names the README's download buttons use.
+# Download them from the run's artifacts. A v* tag also publishes all four as a GitHub Release, under the
+# names the README's download buttons use.
 name: Build installers
 
 # Pull requests build only when they touch the native shell or the build scripts: macOS minutes cost 10x Linux.
@@ -65,7 +65,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          xargs -a scripts/linux-packages.txt sudo apt-get install -y -qq
+          xargs -a scripts/linux-packages.txt sudo apt-get install -y -qq xvfb
       - run: npm ci
       - name: Build the DMG
         if: runner.os == 'macOS'
@@ -74,9 +74,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: scripts/build-exe.ps1
+      # The runtime check needs a display to find a desktop session.
       - name: Build the .deb and AppImage
         if: runner.os == 'Linux'
-        run: scripts/build-linux.sh
+        run: xvfb-run -a scripts/build-linux.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.name }}
@@ -99,5 +100,9 @@ jobs:
         run: |
           cp artifacts/macos-dmg/*.dmg openSkydive-macOS.dmg
           cp artifacts/windows-exe/*-setup.exe openSkydive-Windows-setup.exe
+          # upload-artifact keeps the two Linux paths below their common folder, bundle/.
+          cp artifacts/linux-deb-appimage/deb/*.deb openSkydive-Linux.deb
+          cp artifacts/linux-deb-appimage/appimage/*.AppImage openSkydive-Linux.AppImage
           gh release create "$GITHUB_REF_NAME" openSkydive-macOS.dmg openSkydive-Windows-setup.exe \
+            openSkydive-Linux.deb openSkydive-Linux.AppImage \
             --repo "$GITHUB_REPOSITORY" --title "openSkydive $GITHUB_REF_NAME" --generate-notes
