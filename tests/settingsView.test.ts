@@ -102,10 +102,11 @@ let api: FakeApi;
 let view: SettingsView;
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
-const open = async (pane: string) => {
-  view = await createSettingsView(root, api, pane);
+const openWithVoice = async (pane: string, voice: boolean) => {
+  view = await createSettingsView(root, api, pane, voice);
   await flush();
 };
+const open = (pane: string) => openWithVoice(pane, true);
 const text = () => root.textContent ?? "";
 const byLabel = <T extends HTMLElement>(label: string): T => {
   const found = [...root.querySelectorAll("label")].find((l) => l.textContent?.trim().startsWith(label));
@@ -283,6 +284,27 @@ describe("appearance", () => {
     await flush();
     expect(api.saved.at(-1)?.defaultView).toBe("panel");
   });
+
+  it("turns the mic on when the bar opens unless switched off", async () => {
+    await open("appearance");
+    const box = byLabel<HTMLInputElement>("Microphone on when the bar opens");
+    expect(box.checked).toBe(true);
+    expect(box.disabled).toBe(false);
+    expect(text()).toContain("You can always type instead.");
+    change(box, false);
+    await flush();
+    expect(api.saved.at(-1)?.micOn).toBe(false);
+  });
+
+  it("greys out the mic switch, shown off, and says why when voice is not available", async () => {
+    await openWithVoice("appearance", false);
+    const box = byLabel<HTMLInputElement>("Microphone on when the bar opens");
+    expect(box.disabled).toBe(true);
+    expect(box.checked).toBe(false);
+    expect(text()).toContain("Voice is not available here.");
+    expect(text()).not.toContain("You can always type instead.");
+    expect(api.saved).toEqual([]);
+  });
 });
 
 describe("shortcuts", () => {
@@ -303,6 +325,7 @@ describe("shortcuts", () => {
     await open("shortcuts");
     expect(recorder("toggle").textContent).toBe("⌥Space");
     expect(recorder("pause").textContent).toBe("⌘P");
+    expect(recorder("mic").closest(".shortcut-row")?.textContent).not.toContain("Voice is not available here.");
   });
 
   it("separates the keys that work anywhere from the ones that work in the panel", async () => {
@@ -388,6 +411,34 @@ describe("shortcuts", () => {
   it("offers Reset only for a changed shortcut", async () => {
     await open("shortcuts");
     expect([...root.querySelectorAll("button")].some((b) => b.textContent === "Reset")).toBe(false);
+  });
+
+  it("keeps the Microphone shortcut usable and says why voice is missing when voice is not available", async () => {
+    await openWithVoice("shortcuts", false);
+    expect(recorder("mic").disabled).toBe(false);
+    expect(recorder("mic").closest(".shortcut-row")?.textContent).toContain("Voice is not available here.");
+    expect(recorder("pause").closest(".shortcut-row")?.textContent).not.toContain("Voice is not available here.");
+  });
+
+  it("puts a changed Microphone shortcut back to its default when voice is not available", async () => {
+    api.settings.shortcuts = { mic: "Cmd+K" };
+    await openWithVoice("shortcuts", false);
+    expect(recorder("mic").textContent).toBe("⌘K");
+    button("Reset").click();
+    await flush();
+    expect(api.saved.at(-1)?.shortcuts).toEqual({});
+    expect(recorder("mic").textContent).toBe("⌘D");
+  });
+
+  it("frees the Microphone key for another shortcut once the mic is moved when voice is not available", async () => {
+    await openWithVoice("shortcuts", false);
+    await record("pause", "KeyD", { meta: true });
+    expect(root.querySelector("[role=alert]")?.textContent).toBe("⌘D is used by Pause or resume and Microphone");
+    expect(api.saved).toEqual([]);
+    await record("mic", "KeyJ", { meta: true });
+    await record("pause", "KeyD", { meta: true });
+    expect(root.querySelector("[role=alert]")).toBeNull();
+    expect(api.saved.at(-1)?.shortcuts).toEqual({ mic: "Cmd+J", pause: "Cmd+D" });
   });
 
   it("shows shortcuts on the overlay's buttons until switched off", async () => {

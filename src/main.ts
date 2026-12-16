@@ -44,12 +44,14 @@ async function startBar(): Promise<void> {
   const keys = await PanelKeys.load(await shortcutSource());
   const sync = tauri ? createShellSync(tauriShell, () => ({ quiet: appearance === "mascot" })) : () => {};
   let controller: Controller | null = null;
+  const speech = new WebSpeechSource();
   const show = createView(
     root,
     (intent) => controller?.handle(intent),
     () => keys.labels(),
+    speech.available,
   );
-  const voice = new VoiceLink(new WebSpeechSource(), {
+  const voice = new VoiceLink(speech, {
     heard: (text) => controller?.hear(text),
     submit: (text) => controller?.handle({ type: "submit", text }),
   });
@@ -123,7 +125,7 @@ function startMascot(): void {
 
 async function startSettings(): Promise<void> {
   const platform = (await tauriShell.invoke("platform")) as Platform;
-  const view = await createSettingsView(root, tauriSettingsApi(platform), params.get("pane") ?? "models");
+  const view = await createSettingsView(root, tauriSettingsApi(platform), params.get("pane") ?? "models", new WebSpeechSource().available);
   listenJson<string>("show-pane", (pane) => void view.show(pane));
 }
 
