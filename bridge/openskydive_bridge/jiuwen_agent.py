@@ -31,6 +31,7 @@ from .plan_steps import PROMPT_SECTION
 from .real_agent import NOT_INSTALLED, RealAgent, _authorize_rail, send_openjiuwen_logs_to_root
 from .run_log import RunLog, folder
 from .steering import Steering
+from .window_frames import DeliveredFrames
 
 AGENT_VARIABLE = "OPENSKYDIVE_AGENT"
 CHOICE = "jiuwen"
@@ -119,6 +120,9 @@ class JiuwenAgent(RealAgent):
         self._run_log.mark("plan", before=outcome.before, steps=outcome.records, complete=outcome.complete,
                            finished=outcome.finished, refused=outcome.refused, cut=outcome.cut)
 
+    def _record_local(self, tool: str, record: dict) -> None:
+        self._run_log.mark(tool, **record)
+
     def _build(self):
         settings = from_env(self._env)
         try:
@@ -137,13 +141,22 @@ class JiuwenAgent(RealAgent):
         self._refresh_apps(toolkit, lambda event, **fields: self._run_log.mark(event, **fields))
         card = AgentCard(name=NAME, description=DESCRIPTION)
         deep = DeepAgent(card)
+        from .jiuwen_local_tools import local_tools
         from .jiuwen_tools import RunPlanTool
 
         desktop = ToolkitDesktop(toolkit, self._gated, self.holds, self.steered, call=plain_call, saw=self._saw)
+        call = lambda name, arguments: toolkit.connection.call(name, arguments)  # noqa: E731
+        # Pictures of the window, for region_change: the bridge's own looks, between a step's yes and its end,
+        # so asked through may_look, which leaves the step's accounting alone (review 4, N4).
+        frames = DeliveredFrames(call, self._looked)
+        # The local model's tools, only where this machine can run it; otherwise nothing is added.
+        local, local_prompt = local_tools(self._env, call, self._gated, self._record_local)
         options = {
             "card": card,
-            "tools": [*toolkit.tools, RunPlanTool(lambda: desktop, self._plans, self._record_plan, lambda: self)],
-            "system_prompt": toolkit.system_prompt + PROMPT_SECTION,
+            "tools": [*toolkit.tools,
+                      RunPlanTool(lambda: desktop, self._plans, self._record_plan, lambda: self, lambda: frames),
+                      *local],
+            "system_prompt": toolkit.system_prompt + PROMPT_SECTION + local_prompt,
             "rails": self._rails(toolkit),
             "max_iterations": config.max_iterations,
             "context_engine_config": ContextEngineConfig(context_window_tokens=config.context_window),
@@ -196,6 +209,24 @@ class JiuwenAgent(RealAgent):
         return STEERED_NOTE if note is None and self.steered() else note
 
 
+    async def _looked(self, title: str, code: str) -> str | None:
+        """The bridge's answer for a look of its own (run_plan's pictures for region_change).
+
+        As ``_gated``, but asked of the Authorizer's ``may_look``: the picture before a step is read after
+        the user's yes and before the step runs, and ``Authorizer.__call__`` there would end that step's
+        accounting (its global input then "not recognised", the front app not given back). An authorize
+        without ``may_look`` (no bridge run, or a stand-in) keeps no such accounting and is asked as before.
+        """
+        blocked = self._plans.blocked()
+        if blocked is not None:
+            return blocked
+        if self.steered():
+            return STEERED_NOTE
+        may_look = getattr(self._authorize, "may_look", None)
+        note = await may_look(code) if may_look is not None else await self._authorize(title, code)
+        return STEERED_NOTE if note is None and self.steered() else note
+
+
 class ToolkitDesktop:
     """``run_plan``'s way to the desktop: the bridge's yes first, then the toolkit's one driver connection.
 
@@ -212,7 +243,7 @@ class ToolkitDesktop:
         self._steered = steered  # a new instruction the model has not read yet
         self._saw = saw or (lambda text: None)  # the labels in what a read shows, for the bridge's gate
 
-    async def act(self, title: str, code: str, *, risky: bool = False) -> Reply | str | Held:
+    async def act(self, title: str, code: str, *, risky: bool = False, ready=None) -> Reply | str | Held:
         holds = self._holds()
         note = await self._authorize(title, code, risky=risky)
         if self._steered():
@@ -221,6 +252,11 @@ class ToolkitDesktop:
             return note
         if self._holds() != holds:
             return HELD  # paused while asked about: the plan looks again before it runs the step
+        if ready is not None:
+            await ready()  # after the yes, just before the step: run_plan's picture for region_change
+            # That read is asked about too and may wait out a pause: the window may have changed meanwhile.
+            if self._steered() or self._holds() != holds:
+                return HELD
         output = await asyncio.wait_for(self._call("computer_use", {"title": title, "code": code}),
                                         DRIVER_TIMEOUT)
         data = output.data if isinstance(output.data, dict) else {}

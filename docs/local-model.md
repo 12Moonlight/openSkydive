@@ -1,0 +1,176 @@
+# The local model (`locate`)
+
+With `OPENSKYDIVE_AGENT=jiuwen`, the agent can find a described target ("the third star") in an
+app's window with a vision model that runs on this machine: GUI-Actor-2B
+(`microsoft/GUI-Actor-2B-Qwen2-VL`). The bridge offers the `locate` tool only when a backend for
+that model is installed here. Otherwise it offers nothing extra, and the agent works from the
+app's tree as before.
+
+The bridge never downloads the model. To use it:
+
+## 1. Install a backend into the bridge's environment
+
+Neither is installed by default. Pick one:
+
+| Machine | Backend | Install |
+| --- | --- | --- |
+| Apple silicon | MLX | `uv pip install --python bridge/.venv -e "bridge[local-mlx]"` |
+| Linux or Windows with an NVIDIA card | PyTorch on CUDA | install the CUDA build of `torch` and `torchvision` for the machine, together (pytorch.org gives the command), then `uv pip install --python bridge/.venv -e "bridge[local-torch]"` |
+| Any other (CPU only) | PyTorch on the CPU, only when `OPENSKYDIVE_LOCATE_DEVICE=cpu` is set: about 1.9 s a frame on a 24-thread Xeon, so it is not offered unasked | the CPU build of `torch` and `torchvision`, then the same `local-torch` extra |
+
+With both installed, MLX is used; `OPENSKYDIVE_LOCATE_BACKEND=torch` picks PyTorch.
+
+What it takes on disk, besides the model's files (step 2), measured in a fresh Python 3.12 environment
+on an Apple silicon Mac: `local-mlx` about 780 MB (69 packages: mlx and mlx-metal, mlx-vlm,
+transformers, datasets, scipy and what they need); `local-torch` about 770 MB with the macOS build of
+torch. A CUDA build of torch on Linux or Windows is several GB more (not measured here).
+
+The installers (`scripts/build-*.sh`, `build-exe.ps1`) bundle neither backend nor the model's
+files, so an installed app does not offer `locate` until both are added to its environment.
+
+Install `torchvision` from the same place as `torch`: the model's processor needs it, and a
+`torchvision` from elsewhere can replace your `torch` with another build. PyTorch needs
+transformers 5.27.1 or later, before 6: the model has run with the real weights on 5.27.1 only
+(openJiuwen asks for 4.52.4 or later, so an agent install may bring an older one; upgrade it).
+Another version makes the backend unavailable, with that reason.
+
+## 2. Download the files (about 4.5 GB), at the pinned revision
+
+```bash
+hf download microsoft/GUI-Actor-2B-Qwen2-VL "model.safetensors" "config.json" "generation_config.json" "preprocessor_config.json" "chat_template.json" "tokenizer.json" "tokenizer_config.json" "vocab.json" "merges.txt" "added_tokens.json" "special_tokens_map.json" --revision 8f87b366d004425a9823502553e2097c71116ece
+```
+
+`hf` comes with `huggingface_hub` (older versions call it `huggingface-cli download`). Name the files as above, not after `--include`: with `--include`, `hf` 2.x
+takes the first name as the pattern and the rest as files, and skips `model.safetensors`. The files go
+to the Hugging Face cache (`~/.cache/huggingface/hub`, or `HF_HUB_CACHE` / `HF_HOME`), where the
+bridge looks for them. Both backends use these same files.
+
+Without them, `locate` is not offered, and the bridge's log says so when the agent starts:
+"locate is not offered: the model's files are not on this machine (missing …)". The command above
+is what fetches them; nothing else changes.
+
+### Licences
+
+- **The model's weights**, `microsoft/GUI-Actor-2B-Qwen2-VL` at revision `8f87b366`: MIT, as its
+  model card's metadata states (the repository has no licence file of its own). It is fine-tuned
+  from `Qwen/Qwen2-VL-2B-Instruct`, which is under the Apache License 2.0 (its repository's
+  `LICENSE`, "Copyright 2024 Alibaba Cloud"); the base's terms apply to what is derived from it.
+  You download the weights yourself; openSkydive does not redistribute them.
+- **The code**: the pointer head and its scoring in `bridge/openskydive_bridge/gui_actor.py`,
+  `gui_actor_mlx.py` and `gui_actor_torch.py` are adapted from GUI-Actor
+  (https://github.com/microsoft/GUI-Actor), Copyright (c) 2025 Microsoft, MIT License. Each file
+  says so, and `scripts/adapted-code.json` lists them, so every installer's
+  `THIRD_PARTY_LICENSES.txt` carries the notice and the MIT text.
+- **The backends' packages** (mlx-vlm, torch, transformers and the rest) are installed by you
+  and keep their own licences; they are not in the installers, so not in
+  `THIRD_PARTY_LICENSES.txt`. Should an installer ever bundle them, the licence collection
+  covers them as it is: run over both environments above, every package has a licence text or an
+  identifier with a standard text (with `tokenizers` through `scripts/license-overrides.json`).
+
+## 3. What the bridge checks
+
+- **When the agent starts**: that the 11 files are there with their pinned sizes. Nothing is read.
+- **When the model loads**: the SHA-256 of each file's content, against the list in
+  `bridge/openskydive_bridge/locate_weights.py` (`MANIFEST`), whether the file is a link into the
+  cache or a plain file. Hashing the 4.5 GB takes about 2 s; the result is kept per file (by its
+  path, size and modification time) in `~/.cache/openskydive/locate/verified.json`, so later loads
+  skip it until a file changes.
+- Then it links exactly those files into `~/.cache/openskydive/locate/staged/<revision>/` and
+  loads from there, so no other file next to them is read.
+
+Files that fail the check are not loaded; `locate` answers "not available" with the reason.
+
+The check is against the wrong files: another revision, a partial download, a file put in the
+wrong place. It is not protection against someone who can write to your files: they can also
+change the record of checked files, or swap a file between the check and the load.
+
+To check a file by hand:
+
+```bash
+shasum -a 256 ~/.cache/huggingface/hub/models--microsoft--GUI-Actor-2B-Qwen2-VL/snapshots/8f87b366d004425a9823502553e2097c71116ece/model.safetensors
+```
+
+It must print `63c798ba4fe73c9a92c4d15fa58ca9739774d83bfcd7911d5d2c58310fbd9146`.
+
+## 4. Check that it is on
+
+From the checkout, with the same environment variables the app has:
+
+```bash
+cd bridge && .venv/bin/python -c "import os; from openskydive_bridge.locate_model import choose, Unavailable; b = choose(os.environ); print('locate is not offered: ' + b.reason if isinstance(b, Unavailable) else 'locate is offered')"
+```
+
+It checks what the agent checks when it starts (a backend, the 11 files with their sizes, the settings below)
+and loads nothing. "locate is offered" means the jiuwen agent (`OPENSKYDIVE_AGENT=jiuwen`) offers the tool;
+otherwise the line gives the reason, the same line the bridge's log has when the agent starts. A file that
+fails its SHA-256 check is only found at the first call, which then answers "not available" with the reason.
+
+## Settings
+
+| Variable | Effect |
+| --- | --- |
+| `OPENSKYDIVE_LOCATE=off` | Never offer `locate`. |
+| `OPENSKYDIVE_LOCATE_BACKEND=mlx\|torch` | Use this backend (default: MLX where it can run, else PyTorch). |
+| `OPENSKYDIVE_LOCATE_WEIGHTS=<folder>` | Read the files from this folder instead of the cache. They must be the pinned ones. |
+| `OPENSKYDIVE_LOCATE_PRELOAD=1` | Load the model in the background when the agent starts. Off by default: the model then loads at the first `locate` call, which takes several seconds. |
+| `OPENSKYDIVE_LOCATE_DEVICE=cuda\|cuda:N\|mps\|cpu` | PyTorch only. Default: CUDA, then MPS, the first that is there; the CPU only when named (`cpu`), since a frame takes seconds there. A named device that is not there makes `locate` unavailable. |
+| `OPENSKYDIVE_LOCATE_DTYPE=float32\|float16\|bfloat16` | PyTorch only. Default: bfloat16 on CUDA cards that support it, else float16; float16 on MPS; float32 on the CPU. |
+| `OPENSKYDIVE_LOCATE_THREADS=<n>` | PyTorch only: at most this many CPU threads. |
+
+## What `locate` answers
+
+`locate` gives a candidate, not a finding: the model points at what looks most like the
+description even when it is not there, and its score does not tell (on two machines, targets
+that were not there scored 0.65 to 0.92, as high as those that were). So the answer also says what
+text the picture shows under the point (the driver's text recognition: macOS Vision, Windows
+OCR), for the agent's model to judge, or that it could not check (no text there, or no text
+recognition, as on Linux). With no text right under the point, the nearest line within 24 px is
+given with its distance: the model's point often lands on a button's edge.
+
+Only a score below 0.1 (`OPENSKYDIVE_LOCATE_MIN_SCORE`) is answered "not found": that is a picture
+where nothing stands out. Any other point is a candidate. Near a given floor, devices answer
+differently: the same absent target scored 0.48 on a Linux GPU and 0.57 on a Windows CPU. For a
+small target in a large window, give `region` around where it should be: in a 1944x1215 picture a
+22 px target was hit 17 times in 100 in the whole picture, 99 in 100 with a region (desktop run of 2026-12-16). Below 0.5 and
+without a region, the answer suggests looking again with one around the candidate. A "not found"
+gives no point at all, not even the model's guess.
+
+A call takes about 1 s once the model is loaded: one read of the window's picture, the model, and
+a second read with text recognition for the check. Nothing in it waits for ever: the picture read
+gives up after 10 s, keeping the point after 10 s, the check after 15 s (the candidate is then
+given unchecked), and the model after 60 s (300 s on the call that also loads it). The model's
+thread cannot be stopped, by its limit or by a stop, so until it ends later calls answer "Not available: the
+local model is still working on an earlier picture that took too long" rather than run beside it. A check
+that fails or runs out of time is said ("Not checked: the window could not be read again."), and the answer
+then gives the point as numbers only, without the kept name (`osd_locate_N`): a driver call cut off by its
+limit resets the driver, which drops the names it keeps.
+
+## Memory
+
+Once loaded the model holds about 4.5 GB in 16-bit precision (about 9 GB in float32 on a CPU),
+plus about 1.5 GB to work. Before PyTorch loads it, the free memory on the device is checked (on a
+CUDA card shared with other programs, what is free now); with too little, `locate` answers "not
+available: only N GB free" and tries again at the next call. A load that fails for any other
+reason is not tried again until the bridge restarts. The load time is written to the run log
+(`load_ms`) with the call that loaded it.
+
+## Known limits
+
+- **The score does not say whether a target is there**: the model points at what looks most like the
+  description even when it is absent, so `locate` answers a candidate with the text under it to judge.
+- **Small targets in the whole picture**: a 22 px target in a 1944x1215 picture was hit 17 times in 100;
+  with a `region` around it, 99 in 100. Give `region` when the target is small.
+- **Memory**: about 5 GB from the first load until the bridge exits.
+- **The model's thread cannot be stopped**: past its time limit the call answers "Not available: the local
+  model did not answer within 60 s", and until the thread ends (also after a stop) later calls answer "Not
+  available: the local model is still working on an earlier picture".
+- **A driver call cut off by its limit resets the driver**: a picture read, keeping the point or the check that
+  runs out of time is cancelled, and the driver's names from before (`osd_locate_N` from earlier answers) are
+  gone; using one then fails with a NameError, never clicks elsewhere. After a check that failed, the answer
+  gives the point as numbers only.
+- **Linux has no text recognition** in the driver, so the check under the point says "unchecked" there.
+- **Windows**: where symbolic links cannot be made and the Hugging Face cache is on another drive, staging the
+  files fails ("not available"). Windows text recognition for the check is not yet verified on real hardware,
+  nor PyTorch on MPS.
+- **Window titles**: a title that contains `onScreen=false` or `Coordinate mapping: stale` makes the picture
+  wrongly unusable (cautious: never wrongly usable).

@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OSD star</title>
+<!-- qa/local-model: the form's star from PR #6's planner dry page (dry_page.html), drawn at a new place
+     each round the harness asks for, among a few form controls that are not the star. -->
+<style>
+  html, body { margin: 0; background: #fff; font: 15px/1.4 -apple-system, "Segoe UI", sans-serif; color: #222; }
+  #stage { position: relative; width: 600px; height: 420px; }
+  .decoy { position: absolute; }
+  canvas { position: absolute; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <input class="decoy" style="left:20px; top:20px; width:200px" placeholder="Name">
+  <button class="decoy" style="left:260px; top:20px">Apple</button>
+  <button class="decoy" style="left:330px; top:20px">Banana</button>
+  <button class="decoy" style="left:410px; top:20px">Cherry</button>
+  <button class="decoy" style="left:20px; top:370px">Submit</button>
+  <canvas id="star" width="90" height="90"></canvas>
+</div>
+<script>
+// The window's exact title, unique to this run, so the driver's list_windows finds this window alone.
+const osdTitle = new URLSearchParams(location.search).get("title"); if (osdTitle) document.title = osdTitle;
+const cv = document.getElementById("star");
+let starBox = null;  // the star's points' box in the canvas, CSS px
+function drawStar() {
+  const g = cv.getContext("2d");
+  g.clearRect(0, 0, cv.width, cv.height);
+  g.beginPath();
+  const xs = [], ys = [];
+  for (let i = 0; i < 10; i++) {
+    const a = Math.PI / 5 * i - Math.PI / 2, r = i % 2 ? 16 : 36;
+    xs.push(45 + r * Math.cos(a)); ys.push(45 + r * Math.sin(a));
+    g.lineTo(xs[i], ys[i]);
+  }
+  starBox = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  g.closePath();
+  g.fillStyle = "#ddd"; g.fill();
+  g.strokeStyle = "#a07000"; g.lineWidth = 2; g.stroke();
+}
+let round = -1;
+async function poll() {
+  try {
+    const s = await (await fetch("/state", {cache: "no-store"})).json();
+    if (s.round !== round) {
+      cv.style.left = s.x + "px"; cv.style.top = s.y + "px";
+      drawStar();
+      round = s.round;
+      // Where the star is, as the page itself knows it: the harness's ground truth (CSS px; the window's
+      // sizes give the offset of the page in the window and the scale of the window's picture).
+      const r = cv.getBoundingClientRect();
+      const where = {left: r.left, top: r.top, star: starBox, innerWidth, innerHeight, outerWidth, outerHeight,
+                     devicePixelRatio};
+      requestAnimationFrame(() => requestAnimationFrame(() =>
+        fetch("/shown?round=" + round, {method: "POST", body: JSON.stringify(where)})));
+    }
+  } catch (e) {}
+  setTimeout(poll, 50);
+}
+poll();
+</script>
+</body>
+</html>
