@@ -541,6 +541,7 @@ fn show_settings(app: &AppHandle, pane: &str) {
 }
 
 /// Native glass behind the bar: vibrancy on macOS. Windows draws the CSS tint alone for now.
+/// The glass is square here; `round_corners` clips the whole window, anti-aliased.
 fn glass_effect() -> tauri::utils::config::WindowEffectsConfig {
     use tauri::window::{Effect, EffectState, EffectsBuilder};
     let effect = if cfg!(target_os = "macos") {
@@ -548,11 +549,7 @@ fn glass_effect() -> tauri::utils::config::WindowEffectsConfig {
     } else {
         Effect::Acrylic
     };
-    EffectsBuilder::new()
-        .effect(effect)
-        .state(EffectState::Active)
-        .radius(24.0)
-        .build()
+    EffectsBuilder::new().effect(effect).state(EffectState::Active).build()
 }
 
 fn build_overlay_windows(app: &AppHandle) -> tauri::Result<()> {
@@ -572,7 +569,7 @@ fn build_overlay_windows(app: &AppHandle) -> tauri::Result<()> {
         .inner_size(600.0, 92.0)
         .effects(glass_effect())
         .build()?;
-    let _ = bar;
+    round_corners(&bar);
     let ink = WebviewWindowBuilder::new(app, INK, WebviewUrl::App("index.html?view=ink".into()))
         .title("openSkydive ink")
         .transparent(true)
@@ -636,6 +633,44 @@ fn above_the_dock(window: &WebviewWindow) {
 
 #[cfg(not(target_os = "macos"))]
 fn above_the_dock(_window: &WebviewWindow) {}
+
+/// Matches `--radius` in glass.css, so the window's edge and the CSS border share one curve.
+#[cfg(target_os = "macos")]
+const BAR_RADIUS: f64 = 24.0;
+
+/// Rounds the bar by clipping its content view's layer, which Core Animation anti-aliases at any scale.
+#[cfg(target_os = "macos")]
+fn round_corners(window: &WebviewWindow) {
+    let Ok(ns_window) = window.ns_window() else { return };
+    let ns_window = ns_window.cast::<objc2::runtime::AnyObject>();
+    if ns_window.is_null() {
+        return;
+    }
+    // SAFETY: Tauri hands back this window's live NSWindow, setup runs on the main thread, and a
+    // window always has a content view.
+    unsafe {
+        let view: *mut objc2::runtime::AnyObject = objc2::msg_send![ns_window, contentView];
+        clip_view(view);
+    }
+}
+
+/// Makes the view layer-backed and clips it, and everything drawn inside it, to `BAR_RADIUS`.
+///
+/// # Safety
+/// `view` must be a live NSView.
+#[cfg(target_os = "macos")]
+unsafe fn clip_view(view: *mut objc2::runtime::AnyObject) {
+    let _: () = objc2::msg_send![view, setWantsLayer: true];
+    let layer: *mut objc2::runtime::AnyObject = objc2::msg_send![view, layer];
+    if layer.is_null() {
+        return;
+    }
+    let _: () = objc2::msg_send![layer, setCornerRadius: BAR_RADIUS];
+    let _: () = objc2::msg_send![layer, setMasksToBounds: true];
+}
+
+#[cfg(not(target_os = "macos"))]
+fn round_corners(_window: &WebviewWindow) {}
 
 const MASCOT_SIZE: (f64, f64) = (240.0, 180.0);
 const MASCOT_MARGIN: f64 = 16.0;
@@ -964,5 +999,22 @@ mod tests {
         let large = tauri::include_image!("icons/icon.png");
         assert_eq!(corner_and_mark(&MENU_ICON), (0, true));
         assert_eq!(corner_and_mark(&large), (0, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_clipped_view_draws_inside_the_bar_radius() {
+        use objc2::runtime::AnyObject;
+        // SAFETY: the view is created here, used only here and released at the end. It runs on a test
+        // thread, which AppKit does not promise to allow for NSView; it never joins a window or draws.
+        unsafe {
+            let view: *mut AnyObject = objc2::msg_send![objc2::class!(NSView), new];
+            clip_view(view);
+            let layer: *mut AnyObject = objc2::msg_send![view, layer];
+            let radius: f64 = objc2::msg_send![layer, cornerRadius];
+            let clipped: bool = objc2::msg_send![layer, masksToBounds];
+            let _: () = objc2::msg_send![view, release];
+            assert_eq!((radius, clipped), (BAR_RADIUS, true));
+        }
     }
 }
