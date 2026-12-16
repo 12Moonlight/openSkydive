@@ -24,8 +24,7 @@
 </p>
 
 <p align="center"><sub>The downloads arrive with the first release. Until then, build from source with the quick start below.
-The Linux .deb needs a system whose python3 is 3.12, such as Ubuntu 24.04. The release also has an
-<a href="https://github.com/ThinkFlowLab/openSkydive/releases/latest/download/openSkydive-Linux.AppImage">AppImage</a>.</sub></p>
+The Linux .deb needs a system whose python3 is 3.12, such as Ubuntu 24.04.</sub></p>
 
 openSkydive is a small glass overlay at the top of your screen. Press **⌥Space** (Windows and Linux: **Ctrl+Shift+Space**),
 say or type a task, and an agent clicks and types through your apps to do it. The pill shows each step as it
@@ -307,7 +306,6 @@ with its token can use. The command depends on how you installed openSkydive:
 | macOS disk image | `/Applications/openSkydive.app/Contents/MacOS/openskydive --mcp` |
 | Windows setup `.exe` | `%LOCALAPPDATA%\openSkydive\openskydive.exe --mcp` |
 | Linux `.deb` | `/usr/bin/openskydive --mcp` |
-| Linux AppImage | `/path/to/openSkydive-Linux.AppImage --mcp` |
 | A checkout (`scripts/start.sh`) | `bridge/.venv/bin/openskydive-mcp`, on Windows `bridge\.venv\Scripts\openskydive-mcp.exe` |
 
 For Claude Code on macOS:
@@ -322,7 +320,7 @@ In PowerShell on Windows:
 claude mcp add openskydive -- "$env:LOCALAPPDATA\openSkydive\openskydive.exe" --mcp
 ```
 
-On Linux, put the `.deb` or AppImage command after `--`. In a checkout, run
+On Linux, put the `.deb` command after `--`. In a checkout, run
 `claude mcp add openskydive -- "$PWD/bridge/.venv/bin/openskydive-mcp"` from its folder.
 
 For Codex, in `~/.codex/config.toml` (allow 10 minutes, because a step waits while you decide on Allow or Skip):
@@ -335,8 +333,8 @@ tool_timeout_sec = 600
 ```
 
 On Windows, `command = 'C:\Users\you\AppData\Local\openSkydive\openskydive.exe'`. TOML does not expand
-`%LOCALAPPDATA%`, and single quotes keep the backslashes. On Linux, `command` is `/usr/bin/openskydive` or the
-AppImage path. In a checkout, `command` is the full path of `bridge/.venv/bin/openskydive-mcp`, with no `args`.
+`%LOCALAPPDATA%`, and single quotes keep the backslashes. On Linux, `command` is `/usr/bin/openskydive`. In a
+checkout, `command` is the full path of `bridge/.venv/bin/openskydive-mcp`, with no `args`.
 
 The agent can use openSkydive in two ways:
 
@@ -387,27 +385,26 @@ scripts\build-exe.ps1
 This builds the agent (`scripts\bundle-runtime.ps1`) and a setup `.exe` in `src-tauri\target\release\bundle\nsis\`
 that includes it. Add `-Install` to run it silently for the current user.
 
-### Linux .deb and AppImage
+### Linux .deb
 
 ```bash
 scripts/build-linux.sh
 ```
 
-This builds the agent (`scripts/bundle-runtime.sh`) and a `.deb` package and an AppImage in
-`src-tauri/target/release/bundle/` that include it. Add `--install` to install the `.deb` with apt. The script
-then checks the agent inside both packages. That check needs a desktop session. On a server, run the script
+This builds the agent (`scripts/bundle-runtime.sh`) and a `.deb` package in
+`src-tauri/target/release/bundle/deb/` that includes it. Add `--install` to install the `.deb` with apt. The script
+then checks the agent inside the package. That check needs a desktop session. On a server, run the script
 under `xvfb-run -a`.
 
 The agent's AT-SPI driver runs on the system Python. The build prepares the driver for one Python version: the
 system `python3` when it is 3.11 or newer, else the bundled 3.12. The `.deb` depends on that `python3` version
 and on `python3-gi`, `gir1.2-atspi-2.0`, `at-spi2-core`, `libx11-6` and `libxkbcommon0`. apt installs them with
-it. The AppImage declares no dependencies. Install the same packages before you run it, and make it executable
-with `chmod +x openSkydive-Linux.AppImage`.
+it.
 
 When Actions is turned on, `.github/workflows/build.yml` builds the installers for all three systems on GitHub
 and attaches them to the run as artifacts. Pushing a `v*` tag also publishes them as a GitHub Release, named
-`openSkydive-macOS.dmg`, `openSkydive-Windows-setup.exe`, `openSkydive-Linux.deb` and
-`openSkydive-Linux.AppImage`. The download buttons above link to these names. The released Linux packages need
+`openSkydive-macOS.dmg`, `openSkydive-Windows-setup.exe` and `openSkydive-Linux.deb`. The download buttons
+above link to these names. The released Linux package needs
 Python 3.12. The build machine, Ubuntu 22.04, has python3 3.10. The build therefore prepares the driver for the
 bundled 3.12.
 

@@ -1,6 +1,5 @@
 pub mod agent;
 mod app;
-pub mod appimage;
 pub mod backend;
 pub mod dev_home;
 pub mod esc_esc;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds openSkydive for Linux: a .deb package and an AppImage. Both include the agent's runtime
+# Builds openSkydive for Linux: a .deb package that includes the agent's runtime
 # (scripts/bundle-runtime.sh), so the app runs without a checkout.
 # Usage: scripts/build-linux.sh [--install]
 #   --install  also installs the .deb with apt (asks for your password)
@@ -42,25 +42,22 @@ depends="\"python3 (>= $major.$minor)\", \"python3 (<< $major.$((minor + 1)))\""
 for package in python3-gi gir1.2-atspi-2.0 at-spi2-core libx11-6 libxkbcommon0; do
   depends="$depends, \"$package\""
 done
-npx tauri build --bundles deb,appimage --config src-tauri/tauri.runtime.conf.json \
+npx tauri build --bundles deb --config src-tauri/tauri.runtime.conf.json \
   --config "{\"bundle\": {\"linux\": {\"deb\": {\"depends\": [$depends]}}}}"
 
 out="src-tauri/target/release/bundle"
 deb="$(ls -t "$out"/deb/*.deb | head -n 1)"
-appimage="$(ls -t "$out"/appimage/*.AppImage | head -n 1)"
 
-# Checks the copy of the runtime inside each package, which is what an installed app runs.
+# Checks the copy of the runtime inside the package, which is what an installed app runs.
 unpacked="$(mktemp -d)"
 trap 'rm -rf "$unpacked"' EXIT
 dpkg-deb -x "$deb" "$unpacked/deb"
-(cd "$unpacked" && "$ROOT/$appimage" --appimage-extract >/dev/null)
-for bridge in "$unpacked"/deb/usr/lib/*/bridge "$unpacked"/squashfs-root/usr/lib/*/bridge; do
+for bridge in "$unpacked"/deb/usr/lib/*/bridge; do
   PYTHONPATH="$bridge" "$bridge/runtime/bin/python3" -B -s "$ROOT/scripts/check_runtime.py" ||
     { echo "The packaged copy of the agent runtime in $bridge is incomplete." >&2; exit 1; }
 done
 echo
 echo "Package:  $ROOT/$deb"
-echo "AppImage: $ROOT/$appimage"
 
 if [ "$install" = 1 ]; then
   sudo apt install -y "$ROOT/$deb"

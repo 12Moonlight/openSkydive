@@ -1,5 +1,5 @@
-# Builds the installers: a DMG on macOS, a setup .exe on Windows, and a .deb and an AppImage on Linux.
-# Download them from the run's artifacts. A v* tag also publishes all four as a GitHub Release, under the
+# Builds the installers: a DMG on macOS, a setup .exe on Windows, and a .deb on Linux.
+# Download them from the run's artifacts. A v* tag also publishes all three as a GitHub Release, under the
 # names the README's download buttons use.
 name: Build installers
 
@@ -42,10 +42,8 @@ jobs:
             path: src-tauri/target/release/bundle/nsis/*-setup.exe
           # Builds against an older glibc. The agent still needs the system python3 to be 3.12 (see build-linux.sh).
           - os: ubuntu-22.04
-            name: linux-deb-appimage
-            path: |
-              src-tauri/target/release/bundle/deb/*.deb
-              src-tauri/target/release/bundle/appimage/*.AppImage
+            name: linux-deb
+            path: src-tauri/target/release/bundle/deb/*.deb
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -75,7 +73,7 @@ jobs:
         shell: pwsh
         run: scripts/build-exe.ps1
       # The runtime check needs a display to find a desktop session.
-      - name: Build the .deb and AppImage
+      - name: Build the .deb
         if: runner.os == 'Linux'
         run: xvfb-run -a scripts/build-linux.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -100,9 +98,7 @@ jobs:
         run: |
           cp artifacts/macos-dmg/*.dmg openSkydive-macOS.dmg
           cp artifacts/windows-exe/*-setup.exe openSkydive-Windows-setup.exe
-          # upload-artifact keeps the two Linux paths below their common folder, bundle/.
-          cp artifacts/linux-deb-appimage/deb/*.deb openSkydive-Linux.deb
-          cp artifacts/linux-deb-appimage/appimage/*.AppImage openSkydive-Linux.AppImage
+          cp artifacts/linux-deb/*.deb openSkydive-Linux.deb
           gh release create "$GITHUB_REF_NAME" openSkydive-macOS.dmg openSkydive-Windows-setup.exe \
-            openSkydive-Linux.deb openSkydive-Linux.AppImage \
+            openSkydive-Linux.deb \
             --repo "$GITHUB_REPOSITORY" --title "openSkydive $GITHUB_REF_NAME" --generate-notes
