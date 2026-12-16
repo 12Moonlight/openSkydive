@@ -142,13 +142,13 @@ def rust_packages(manifest: Path, targets: list[str]) -> list[Package]:
 
 
 def node_packages(root: Path) -> list[Package]:
-    lock = json.loads((root / "package-lock.json").read_text())
+    lock = json.loads((root / "package-lock.json").read_text(encoding="utf-8"))
     packages = []
     for path, entry in lock["packages"].items():
         if not path or entry.get("dev"):
             continue
         folder = root / path
-        manifest = json.loads((folder / "package.json").read_text())
+        manifest = json.loads((folder / "package.json").read_text(encoding="utf-8"))
         license = manifest.get("license")
         author = manifest.get("author")
         authors = (author,) if isinstance(author, str) else (author["name"],) if isinstance(author, dict) else ()
@@ -188,7 +188,7 @@ def python_package(dist_info: Path) -> Package:
 
 
 def python_packages(site: Path) -> list[Package]:
-    packages = [python_package(dist_info) for dist_info in site.glob("*.dist-info")]
+    packages = [python_package(dist_info) for dist_info in site.rglob("*.dist-info")]
     if not packages:
         raise FileNotFoundError(f"{site}: no Python distributions (*.dist-info) to list")
     return packages
@@ -235,7 +235,7 @@ def render(sections: list[Section], standard_texts: Path) -> str:
     ]
     standard: set[str] = set()
     for section in sections:
-        packages = sorted(section.packages, key=lambda p: (p.name.lower(), p.version))
+        packages = sorted(section.packages, key=lambda p: (p.name.lower(), p.version, p.files))
         lines += ["=" * 78, f"{section.title} ({len(packages)})", "=" * 78, ""]
         if section.shipped_at:
             lines += ["Their licence files ship with them. Paths are relative to the folder of this file.", ""]
@@ -246,7 +246,8 @@ def render(sections: list[Section], standard_texts: Path) -> str:
     if standard:
         lines += ["=" * 78, "Standard licence texts", "=" * 78, ""]
         for identifier in sorted(standard):
-            lines += [RULE, identifier, "", (standard_texts / f"{identifier}.txt").read_text().strip(), ""]
+            text = (standard_texts / f"{identifier}.txt").read_text(encoding="utf-8")
+            lines += [RULE, identifier, "", text.strip(), ""]
     return "\n".join(lines)
 
 
@@ -271,7 +272,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> None:
     args = parse_args(argv)
     args.out.unlink(missing_ok=True)
-    overrides: Overrides = json.loads(args.overrides.read_text())
+    overrides: Overrides = json.loads(args.overrides.read_text(encoding="utf-8"))
     crates = overridden(rust_packages(args.cargo_manifest, args.rust_target), overrides["cargo"])
     npm = overridden(node_packages(args.node_root), overrides["npm"])
     sections = [
@@ -287,7 +288,7 @@ def main(argv: list[str]) -> None:
     except LicenseError as error:
         sys.exit(f"Cannot write {args.out}: these packages need a licence decision:\n{error}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(text)
+    args.out.write_text(text, encoding="utf-8")
     print(f"Wrote {args.out}: " + ", ".join(f"{len(s.packages)} {s.title.split()[0]}" for s in sections))
 
 

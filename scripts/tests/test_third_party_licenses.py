@@ -1,6 +1,7 @@
 """Runs scripts/third_party_licenses.py on tiny fake crate, npm and dist-info trees."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -75,14 +76,18 @@ class Tree:
             write(folder / file, content)
 
     def run(self, *extra: str) -> subprocess.CompletedProcess[str]:
+        return self.run_with([], dict(os.environ), *extra)
+
+    def run_with(self, flags: list[str], env: dict[str, str], *extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
-                sys.executable, "-I", str(SCRIPT), "--out", str(self.out), "--standard-texts", str(self.texts),
-                "--overrides", str(self.overrides), *extra,
+                sys.executable, "-I", *flags, str(SCRIPT), "--out", str(self.out), "--standard-texts",
+                str(self.texts), "--overrides", str(self.overrides), *extra,
             ],
             capture_output=True,
             text=True,
             check=False,
+            env=env,
         )
 
     def run_rust(self, manifest: Path) -> subprocess.CompletedProcess[str]:
@@ -264,11 +269,39 @@ class PythonTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def run_python(self) -> subprocess.CompletedProcess[str]:
-        return self.tree.run(
+    def python_options(self) -> list[str]:
+        return [
             "--cargo-manifest", str(self.manifest), "--rust-target", HOST, "--node-root", str(self.tree.node),
             "--python-site", str(self.tree.site), "--python-site-label", "runtime/site-packages",
-        )
+        ]
+
+    def run_python(self) -> subprocess.CompletedProcess[str]:
+        return self.tree.run(*self.python_options())
+
+    def test_lists_distributions_vendored_inside_other_packages(self) -> None:
+        self.tree.dist("top", "License: MIT", {"LICENSE": "top\n"})
+        vendored = self.tree.site / "driver" / ".build" / "runtime" / "inner-1.0.0.dist-info"
+        write(vendored / "METADATA", "Metadata-Version: 2.4\nName: inner\nVersion: 1.0.0\nLicense: MIT\n")
+        write(vendored / "LICENSE", "inner\n")
+
+        result = self.run_python()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_text()
+        self.assertIn("inner 1.0.0 (MIT)", text)
+        self.assertIn("runtime/site-packages/driver/.build/runtime/inner-1.0.0.dist-info/LICENSE", text)
+
+    def test_writes_utf8_when_the_locale_encoding_is_ascii(self) -> None:
+        self.tree.dist("accented", "License: MIT\nAuthor: Łukasz Gdańsk", {})
+        write(self.tree.texts / "MIT.txt", "Standard MIT text, © its authors.\n")
+        env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+
+        result = self.tree.run_with(["-X", "utf8=0"], env, *self.python_options())
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_bytes().decode("utf-8")
+        self.assertIn("Copyright: Łukasz Gdańsk", text)
+        self.assertIn("© its authors", text)
 
     def test_points_to_shipped_dist_info_licence_files_without_copying_them(self) -> None:
         self.tree.dist("shipped", "License-Expression: Apache-2.0", {"licenses/NOTICE": "shipped notice\n"})
