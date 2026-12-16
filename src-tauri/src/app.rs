@@ -839,3 +839,28 @@ pub fn run() {
         .run(context)
         .expect("openSkydive failed to start");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The highest alpha among the four corner pixels, and whether any pixel is fully drawn.
+    fn corner_and_mark(image: &tauri::image::Image<'_>) -> (u8, bool) {
+        let (w, h, rgba) = (image.width() as usize, image.height() as usize, image.rgba());
+        let alpha = |x: usize, y: usize| rgba[(y * w + x) * 4 + 3];
+        let corners = [alpha(0, 0), alpha(w - 1, 0), alpha(0, h - 1), alpha(w - 1, h - 1)];
+        (corners.into_iter().max().unwrap(), rgba.chunks(4).any(|pixel| pixel[3] == 255))
+    }
+
+    #[test]
+    fn the_tray_glyph_is_see_through_around_the_mark() {
+        assert_eq!(corner_and_mark(&TRAY_GLYPH), (0, true));
+    }
+
+    #[test]
+    fn the_app_icons_have_see_through_corners() {
+        let large = tauri::include_image!("icons/icon.png");
+        assert_eq!(corner_and_mark(&MENU_ICON), (0, true));
+        assert_eq!(corner_and_mark(&large), (0, true));
+    }
+}
