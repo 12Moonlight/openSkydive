@@ -1,0 +1,71 @@
+"""Which app is in front, and bringing it back after a step that took over the mouse and keyboard.
+
+A click through ``computer`` brings the app it clicks forward and leaves it there. When such a
+step ends, the app you had in front is brought back. Only macOS can do this here; elsewhere
+nothing is brought back.
+"""
+
+import logging
+import re
+import subprocess
+import sys
+from typing import Protocol
+
+log = logging.getLogger(__name__)
+
+_PID = re.compile(r'"pid"\s*=\s*(\d+)')
+_BUNDLE = re.compile(r'"LSBundlePath"\s*=\s*"([^"]+)"')
+_TIMEOUT = 2.0
+
+
+class Foreground(Protocol):
+    def front(self) -> int | None:
+        """The process id of the app in front, or None if that cannot be told."""
+
+    def bring_back(self, app: int) -> bool:
+        """Ask for this app to be in front again; whether the request was made."""
+
+
+class MacForeground:
+    """Reads the front app from Launch Services and brings one forward the way the Dock does.
+
+    ``open -a`` goes through Launch Services, as clicking the app in the Dock would; an app with
+    no window open may open one. ``NSRunningApplication activateWithOptions:`` was tried first:
+    from the bridge, a background process, it returned YES and left the other app in front
+    (macOS 26). Neither needs a permission: no Accessibility, no Automation and no Apple events.
+    """
+
+    def front(self) -> int | None:
+        try:
+            asn = _lsappinfo("front").strip()
+            if not asn:
+                return None
+            found = _PID.search(_lsappinfo("info", "-only", "pid", asn))
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return int(found.group(1)) if found else None
+
+    def bring_back(self, app: int) -> bool:
+        try:
+            asn = _lsappinfo("find", f"pid={app}").strip()
+            found = _BUNDLE.search(_lsappinfo("info", "-only", "bundlepath", asn)) if asn else None
+            if found is None:
+                return False  # it has quit, or has no bundle to open
+            opened = subprocess.run(["/usr/bin/open", "-a", found.group(1)], capture_output=True, timeout=_TIMEOUT)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return opened.returncode == 0
+
+
+def _lsappinfo(*args: str) -> str:
+    return subprocess.run(
+        ["/usr/bin/lsappinfo", *args], capture_output=True, text=True, timeout=_TIMEOUT, check=False
+    ).stdout
+
+
+def desktop_foreground() -> Foreground | None:
+    """The front app of this desktop, or None where it cannot be brought back."""
+    if sys.platform != "darwin":
+        log.info("Cannot bring your app back to the front here after the agent uses the mouse and keyboard")
+        return None
+    return MacForeground()
