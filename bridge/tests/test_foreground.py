@@ -11,9 +11,17 @@ def test_off_macos_nothing_is_brought_back(monkeypatch):
 
 
 def test_the_front_app_is_read_from_launch_services(monkeypatch):
-    answers = {("front",): "ASN:0x0-0x1a01a:\n", ("info", "-only", "pid", "ASN:0x0-0x1a01a:"): '"pid"=4242\n'}
+    answers = {("front",): "ASN:0x0-0x1a01a:\n", ("info", "-only", "pid", "ASN:0x0-0x1a01a:"): '"pid"=4242\n',
+               ("info", "-only", "bundleid", "ASN:0x0-0x1a01a:"): '"CFBundleIdentifier"="com.apple.Notes"\n'}
     monkeypatch.setattr(foreground, "_lsappinfo", lambda *args: answers[args])
     assert MacForeground().front() == 4242
+
+
+def test_openskydives_own_bar_in_front_is_not_an_app_to_type_into_or_bring_back(monkeypatch):
+    answers = {("front",): "ASN:0x0-0x1b01b:\n", ("info", "-only", "pid", "ASN:0x0-0x1b01b:"): '"pid"=5151\n',
+               ("info", "-only", "bundleid", "ASN:0x0-0x1b01b:"): f'"CFBundleIdentifier"="{foreground.OWN_BUNDLE_ID}"\n'}
+    monkeypatch.setattr(foreground, "_lsappinfo", lambda *args: answers[args])
+    assert MacForeground().front() is None
 
 
 
@@ -41,3 +49,15 @@ def test_an_app_is_brought_back_by_opening_its_bundle(monkeypatch):
 def test_an_app_that_has_quit_is_not_brought_back(monkeypatch):
     monkeypatch.setattr(foreground, "_lsappinfo", lambda *args: "")
     assert not MacForeground().bring_back(4242)
+
+
+def test_the_name_of_an_app_is_read_from_launch_services(monkeypatch):
+    answers = {("find", "pid=4242"): "ASN:0x0-0x1a01a:\n",
+               ("info", "-only", "name", "ASN:0x0-0x1a01a:"): '"LSDisplayName"="Notes"\n'}
+    monkeypatch.setattr(foreground, "_lsappinfo", lambda *args: answers[args])
+    assert MacForeground().name(4242) == "Notes"
+
+
+def test_an_app_that_has_quit_has_no_name(monkeypatch):
+    monkeypatch.setattr(foreground, "_lsappinfo", lambda *args: "")
+    assert MacForeground().name(4242) is None

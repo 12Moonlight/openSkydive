@@ -88,6 +88,7 @@ class Session:
         self._unpaused = asyncio.Event()
         self._unpaused.set()
         self._run: Run | None = None
+        self._authorize: Authorizer | None = None
         self._worker: asyncio.Task | None = None
         self._commands = {
             "start": self._start,
@@ -158,6 +159,8 @@ class Session:
     async def _pause(self, command: Command) -> None:
         if self._running() and self._unpaused.is_set():
             self._unpaused.clear()
+            if self._authorize is not None:
+                self._authorize.paused(by_your_input=False)
             self._run.say("paused", reason=PAUSED_BY_USER, resumable=True)
 
     async def _resume(self, command: Command) -> None:
@@ -165,6 +168,8 @@ class Session:
             self._run.say("resumed")
             if self._hands_off is not None:
                 self._hands_off.started()
+            if self._authorize is not None:
+                self._authorize.resumed()
             self._unpaused.set()
 
     async def _answer(self, command: Command) -> None:
@@ -195,6 +200,8 @@ class Session:
             free = self._unpaused.is_set() and not self._confirmations.waiting and not run.ended
             if free and self._hands_off.user_active():
                 self._unpaused.clear()
+                if self._authorize is not None:
+                    self._authorize.paused(by_your_input=True)
                 run.say("paused", reason=YOU_MOVED, resumable=True)
 
     def _running(self) -> bool:
@@ -218,6 +225,7 @@ class Session:
         if self._hands_off is not None:
             self._hands_off.started()
         self._run = run
+        self._authorize = authorize
         run.say("thinking")
         self._worker = asyncio.create_task(self._drive(agent, run, request, self._conversations[task], authorize))
 
@@ -245,14 +253,18 @@ class Session:
                 worker.cancel()
 
         watcher = asyncio.create_task(self._watch(run)) if self._hands_off and self._mode == "act" else None
+        stopped = False
         try:
             summary = await agent.run(query, conversation_id, heard, authorize)
+        except asyncio.CancelledError:
+            stopped = True
+            raise
         except Exception as error:  # noqa: BLE001 - any agent failure is reported, not raised
             log.error("Agent failed: %s", type(error).__name__)
             run.failed(error)
         else:
             run.done(summary)
         finally:
-            authorize.give_back()
+            authorize.ended(stopped)
             if watcher is not None:
                 watcher.cancel()

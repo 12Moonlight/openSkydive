@@ -39,11 +39,22 @@ COMPUTER_LOOKS = frozenset(("app", "list_apps", "list_windows", "read", "point",
 _COMPUTER_NAMES = frozenset(("computer", "Computer"))
 _COMPUTER_WORD = re.compile(r"\b(?:computer|Computer)\b")
 _LOOK_AFTER = re.compile(r"\s*\.\s*(?:" + "|".join(sorted(COMPUTER_LOOKS)) + r")\b")
-# Ways to reach an object without naming it.
+# Ways to reach an object without naming it: as text, for code that does not parse, and as calls and attributes.
 _INDIRECT = re.compile(
     r"\b(?:globals|locals|vars|eval|exec|compile|__import__|__getattribute__|import_module)\s*\(|__dict__|__builtins__|\bsys\.modules\b"
 )
-_METHOD_NAME = re.compile("|".join(sorted(GLOBAL_INPUT_METHODS)))
+_INDIRECT_CALLS = frozenset(("globals", "locals", "vars", "eval", "exec", "compile", "__import__", "import_module", "__getattribute__"))
+_INDIRECT_ATTRIBUTES = frozenset(("__dict__", "__builtins__", "modules", "__getattribute__"))
+_METHOD_NAME = re.compile(r"\b(?:" + "|".join(sorted(GLOBAL_INPUT_METHODS)) + r")\b")
+_METHOD_CALLED = re.compile(r"\b(?:" + "|".join(sorted(GLOBAL_INPUT_METHODS)) + r")\s*\(")  # code inside a string
+# Builtins that only look at what they are given; Computer passed to them is not taken over.
+_LOOKING_BUILTINS = frozenset(("print", "repr", "str", "dir", "type", "isinstance", "id", "hasattr", "help", "callable"))
+# Global input that goes to the app in front, and global input that says where it goes.
+KEYS_TO_FRONT = frozenset(("type_text", "press_key", "paste"))
+POINTER_METHODS = frozenset(("click", "drag", "begin_drag"))
+# Global input that leaves the app it reached in front, so keys may follow it. Not begin_drag: on macOS a
+# held press does not bring its app forward (measured: the release does), so the app in front is unknown.
+AIMING_METHODS = frozenset(("click", "drag"))
 # The computer-use SDK's packages. Code that imports them can build its own Computer.
 _SDK_PACKAGES = frozenset(
     ("computer_use", "computer_use_engine", "computer_use_agent", "computer_use_mcp", "interface_adapter", "os_adapter")
@@ -84,14 +95,14 @@ def takes_over_input(code: str) -> bool:
     Best effort, not a security boundary: input it cannot see, such as a drag held over from an
     earlier step, is only noticed afterwards from the step's receipt (used_global_input).
     """
-    if _INDIRECT.search(code) and _METHOD_NAME.search(code):
-        return True
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError):
+        if _INDIRECT.search(code) and _METHOD_NAME.search(code):
+            return True
         return any(not _LOOK_AFTER.match(code, word.end()) for word in _COMPUTER_WORD.finditer(code))
     imported, objects, classes = _sdk_imports(tree)
-    if imported and _METHOD_NAME.search(code):
+    if (imported or _reaches_indirectly(tree)) and _names_global_method(tree):
         return True
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     names = _computer_names(tree, parents, objects | classes, classes)
@@ -102,19 +113,54 @@ def takes_over_input(code: str) -> bool:
 
 
 def _sdk_imports(tree: ast.AST) -> tuple[bool, set[str], set[str]]:
-    """Whether the code imports the SDK, and the names that import gives ``computer`` and ``Computer``."""
+    """Whether the code imports the SDK in a way that can reach Computer, and the names that gives
+    ``computer`` and ``Computer``.
+
+    A whole package (``import computer_use``) or ``*`` can reach it; ``from computer_use import
+    ComputerUseError`` or ``ClickOption`` cannot, and is not counted.
+    """
     imported, objects, classes = False, set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imported = imported or any(alias.name.split(".")[0] in _SDK_PACKAGES for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in _SDK_PACKAGES:
-            imported = True
             for alias in node.names:
-                if alias.name == "Computer":
+                if alias.name == "*":
+                    imported = True
+                elif alias.name == "Computer":
                     classes.add(alias.asname or alias.name)
                 elif alias.name == "computer":
                     objects.add(alias.asname or alias.name)
     return imported, objects, classes
+
+
+def _names_global_method(tree: ast.AST) -> bool:
+    """Whether the code names a global input method: as an attribute, a name or a whole string."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in GLOBAL_INPUT_METHODS:
+            return True
+        if isinstance(node, ast.Name) and node.id in GLOBAL_INPUT_METHODS:
+            return True
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in GLOBAL_INPUT_METHODS or _METHOD_CALLED.search(node.value):
+                return True
+    return False
+
+
+def _reaches_indirectly(tree: ast.AST) -> bool:
+    """Whether the code reaches objects without naming them (``globals()``, ``eval``, ``__dict__``, ``sys.modules``)."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+            if name in _INDIRECT_CALLS:
+                return True
+        elif isinstance(node, ast.Attribute) and node.attr in _INDIRECT_ATTRIBUTES:
+            if node.attr != "modules" or (isinstance(node.value, ast.Name) and node.value.id == "sys"):
+                return True
+        elif isinstance(node, ast.Name) and node.id == "__builtins__":
+            return True
+    return False
 
 
 def _reference(node: ast.AST, names: set[str]) -> str | None:
@@ -172,7 +218,20 @@ def _harmless(node: ast.AST, parents: dict, classes: set[str]) -> bool:
     parent = parents.get(expression)
     if isinstance(parent, ast.Attribute) and parent.value is expression:
         return parent.attr in COMPUTER_LOOKS
+    if _only_looked_at(expression, parents):
+        return True
     return _alias_bound(expression, parents) is not None
+
+
+def _only_looked_at(expression: ast.AST, parents: dict) -> bool:
+    """Passed only to builtins that look (``print(computer)``, ``print(dir(computer))``)."""
+    parent = parents.get(expression)
+    if not (isinstance(parent, ast.Call) and expression in parent.args):
+        return False
+    if not (isinstance(parent.func, ast.Name) and parent.func.id in _LOOKING_BUILTINS):
+        return False
+    above = parents.get(parent)
+    return isinstance(above, ast.Expr) or _only_looked_at(parent, parents)
 
 
 def used_global_input(result: Any) -> bool:
@@ -192,19 +251,130 @@ def used_global_input(result: Any) -> bool:
     return False
 
 
+_KEYS_WORD = re.compile(r"\.\s*(?:type_text|press_key|paste)\s*\(")
+
+
+def _computer_calls(code: str, methods: frozenset[str]) -> list[tuple[int, int]] | None:
+    """Where the code calls these methods on the Computer object (line, column), in order; None if it does not parse."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return None
+    _, objects, classes = _sdk_imports(tree)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    names = _computer_names(tree, parents, objects | classes, classes)
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in methods:
+            base = node.func.value
+            on_class_call = isinstance(base, ast.Call) and _is_class(base.func, classes)
+            if _reference(base, names) is not None or on_class_call:
+                found.append((node.lineno, node.col_offset))
+    return sorted(found)
+
+
+def _computer_call_nodes(tree: ast.AST, methods: frozenset[str]) -> list[ast.Call]:
+    _, objects, classes = _sdk_imports(tree)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    names = _computer_names(tree, parents, objects | classes, classes)
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in methods:
+            base = node.func.value
+            if _reference(base, names) is not None or (isinstance(base, ast.Call) and _is_class(base.func, classes)):
+                found.append(node)
+    return found
+
+
+def _parsed(code: str) -> ast.AST | None:
+    try:
+        return ast.parse(code)
+    except (SyntaxError, ValueError):
+        return None
+
+
+def points_at_screen(code: str) -> bool:
+    """Whether the code clicks, scrolls or drags through ``computer`` at whatever is at a point now:
+    every such call but ``click(target=...)``, which exposes its target's window first."""
+    tree = _parsed(code)
+    if tree is None:
+        return False
+    for call in _computer_call_nodes(tree, POINTER_METHODS | {"scroll"}):
+        if not (call.func.attr == "click" and any(k.arg == "target" for k in call.keywords)):
+            return True
+    return False
+
+
+def drags_held(code: str) -> set[str]:
+    """Names this code binds to a drag it starts through ``computer`` (``g = computer.begin_drag(p)``)."""
+    tree = _parsed(code)
+    if tree is None:
+        return set()
+    starts = set(map(id, _computer_call_nodes(tree, frozenset(("begin_drag",)))))
+    return {
+        target.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign) and id(node.value) in starts
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+
+
+def continues_drag(code: str, held: set[str]) -> bool:
+    """Whether this code calls a method of a drag an earlier step started (``g.release()``), as the driver
+    teaches: the same take-over, already asked about, going on."""
+    tree = _parsed(code)
+    if tree is None or not held:
+        return False
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in held
+        for node in ast.walk(tree)
+    )
+
+
+def keys_to_front(code: str) -> bool:
+    """Whether this code types through ``computer``: type_text, press_key and paste go to the app in front.
+
+    Code that does not parse counts when it names one of them and takes over.
+    """
+    calls = _computer_calls(code, KEYS_TO_FRONT)
+    if calls is None:
+        return bool(_KEYS_WORD.search(code)) and takes_over_input(code)
+    return bool(calls)
+
+
+def aims_its_keys(code: str) -> bool:
+    """Whether a global click or drag comes before this code's first keys through ``computer``, in the order written.
+
+    Best effort: the order written is not the order run in loops and branches.
+    """
+    keys = _computer_calls(code, KEYS_TO_FRONT)
+    pointer = _computer_calls(code, AIMING_METHODS)
+    return bool(keys) and bool(pointer) and pointer[0] < keys[0]
+
+
+def points_globally(code: str) -> bool:
+    """Whether the code clicks or drags (a whole drag, not begin_drag) through ``computer``, which brings the app it reaches to the front."""
+    return bool(_computer_calls(code, AIMING_METHODS))
+
+
 def presses_keys(code: str) -> bool:
     """Whether this code presses keys, which may include the Esc the app holds while a task runs."""
     return bool(_PRESS_KEY.search(code))
 
 
-def needs_confirmation(title: str, code: str) -> bool:
+def needs_confirmation(title: str, code: str, takes_over: bool = False) -> bool:
     """Whether the user should be asked before this call runs.
 
     Best effort: it reads the words the model chose for the step, not what is on screen.
+    takes_over: the caller already counts this step as taking over (see Authorizer).
     """
     if not is_input(code):
         return False
-    return takes_over_input(code) or bool(_RISKY.search(title) or _RISKY.search(code))
+    return takes_over or takes_over_input(code) or bool(_RISKY.search(title) or _RISKY.search(code))
 
 
 class Gate:
@@ -227,7 +397,7 @@ class Gate:
     def mode(self) -> str:
         return self._mode
 
-    def check(self, title: str, code: str) -> Decision | OutOfScope:
+    def check(self, title: str, code: str, takes_over: bool = False) -> Decision | OutOfScope:
         # Input never runs outside act mode, so it is shown as the plan or the guide whatever it reaches.
         if is_input(code) and self._mode != "act":
             return Decision.REFUSE
@@ -236,6 +406,6 @@ class Gate:
             return OutOfScope(outside)
         if not is_input(code):
             return Decision.ALLOW
-        if self._confirm_all or (self._confirm and needs_confirmation(title, code)):
+        if self._confirm_all or (self._confirm and needs_confirmation(title, code, takes_over)):
             return Decision.CONFIRM
         return Decision.ALLOW

@@ -1,6 +1,12 @@
 import pytest
 
 from openskydive_bridge.gate import (
+    points_globally,
+    continues_drag,
+    drags_held,
+    points_at_screen,
+    aims_its_keys,
+    keys_to_front,
     Decision,
     Gate,
     OutOfScope,
@@ -156,7 +162,7 @@ def test_a_click_outside_the_shared_app_is_kept_from_running_when_acting():
         "c: Computer = computer",
         "def f(c=computer):\n    pass",
         "objects = {'c': computer}",
-        "print(computer)",
+        "log(computer)",  # passed on; only builtins that look, such as print, are let off
         "computer._global_input('click', {}, ())",
         "computer.close()",
         # Reaching it without naming it, where a global input method's name is in the code.
@@ -263,3 +269,83 @@ def test_a_receipt_of_background_input_is_not():
     assert not used_global_input(_receipt("globalHID", state="notInvoked"))
     assert not used_global_input({})
     assert not used_global_input(None)
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("computer.type_text('Ann')", True),
+        ("computer.press_key('cmd+w')", True),
+        ("c = computer\nc.paste('Ann')", True),
+        ("computer.click(target=p)\ncomputer.type_text('Ann')", True),
+        ("computer.click(at=(3, 4))\ncomputer.press_key('return')", True),
+        ("app.element(4).type_text('Ann')", False),
+        ("computer.scroll('down', at=(3, 4))", False),
+        ("computer.read()", False),
+    ],
+)
+def test_keys_through_computer_go_to_the_app_in_front(code, expected):
+    assert keys_to_front(code) is expected
+
+
+# Review 2 of PR #27: what does not reach the mouse and keyboard is not taken for it.
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from computer_use import ComputerUseError\napp.type_text('x')",
+        "from computer_use import ClickOption\nel.click(ClickOption(count=2))",
+        "import computer_use\nnote = 'scroll down'\napp.read()",
+        "# eval( is not used here\napp.element(1).click()  # then paste",
+        "print(computer)",
+        "print(dir(computer))",
+    ],
+)
+def test_code_that_does_not_reach_the_mouse_and_keyboard_is_not_taken_for_it(code):
+    assert not takes_over_input(code) and not keys_to_front(code)
+
+
+@pytest.mark.parametrize("code", ["print(computer)", "print(dir(computer))"])
+def test_looking_at_the_computer_object_is_not_input_in_a_dry_run(code):
+    assert Gate("dry", EveryApp()).check("Look", code) is Decision.ALLOW
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("computer.click(target=p)\ncomputer.type_text('Ann')", True),
+        ("c = computer\nc.drag(a, b)\nc.press_key('return')", True),
+        ("computer.type_text('x')\ncomputer.click(target=btn)", False),
+        ("app.element('f').click()\ncomputer.type_text('q')", False),
+        ("computer.scroll('down', at=(1, 2))\ncomputer.type_text('q')", False),
+        ("computer.type_text('q')", False),
+    ],
+)
+def test_keys_are_aimed_only_by_a_global_click_or_drag_written_before_them(code, expected):
+    assert aims_its_keys(code) is expected
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("computer.click(at=(1, 2))", True),
+        ("computer.scroll('down', at=(1, 2))", True),
+        ("computer.drag(a, b)", True),
+        ("computer.click(target=p)", False),
+        ("app.element(2).click()", False),
+    ],
+)
+def test_input_at_a_screen_point_is_told_from_input_at_a_target(code, expected):
+    assert points_at_screen(code) is expected
+
+
+def test_a_drag_begun_in_one_step_is_continued_by_its_methods_in_the_next():
+    held = drags_held("g = computer.begin_drag(p)")
+    assert held == {"g"}
+    assert continues_drag("g.release()", held) and continues_drag("g.move_and_observe(q)", held)
+    assert not continues_drag("h.release()", held) and not continues_drag("g.release()", set())
+
+
+def test_a_held_press_does_not_say_where_keys_go():
+    assert not points_globally("g = computer.begin_drag(p)")
+    assert not aims_its_keys("g = computer.begin_drag(p)\ncomputer.type_text('x')")
