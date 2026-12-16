@@ -6,6 +6,7 @@ agent's smoke steps need agent/ importable; without it they print SKIP with the 
   must be {} and only the full goal state passes; a double star toggle (a failure seen before) must fail.
 - calc: the display rule on tree text shaped like a real read: only the display line counts, exactly 84.
 """
+import argparse
 import json, sys, urllib.request
 from pathlib import Path
 
@@ -221,6 +222,109 @@ except ImportError:
 else:
     checks["bridge_task: the answer is a command the bridge accepts"] = parse_command(
         json.dumps({"dir": "command", **answer_for(CONFIRM_EV, "allow", "qa1")})) is not None
+
+# Review of this PR: arguments that would run the whole suite by mistake, and runs that pass with no result.
+import contextlib  # noqa: E402
+
+
+class Reached(Exception):
+    pass
+
+
+def refused_before_preflight(*argv):
+    """run.py with these arguments stops at the argument check, before preflight (and so before any run)."""
+    saved_argv, saved_pf = sys.argv, run.preflight
+    sys.argv = ["run.py", *argv]
+    run.preflight = lambda *a, **kw: (_ for _ in ()).throw(Reached())
+    try:
+        with open(os.devnull, "w") as quiet, contextlib.redirect_stderr(quiet):
+            run.main()
+    except SystemExit as e:
+        return e.code == 2
+    except Reached:
+        return False
+    finally:
+        sys.argv, run.preflight = saved_argv, saved_pf
+    return False
+
+
+checks["run: --smoke-only with --no-smoke is refused before anything runs"] = refused_before_preflight("--smoke-only", "--no-smoke")
+checks["run: --warm 0 is refused before anything runs"] = refused_before_preflight("--warm", "0")
+with tempfile.TemporaryDirectory() as td:
+    stub = Path(td) / "python"
+    stub.write_text("#!/bin/sh\nexit 3\n"); stub.chmod(0o755)
+    args = argparse.Namespace(model="m", bridge_python=str(stub), warm=1, confirm="allow", diag=False)
+    saved_key = os.environ.get("ANTHROPIC_API_KEY")
+    os.environ["ANTHROPIC_API_KEY"] = "k-test"  # agent_env reads it; the stub sends nothing
+    try:
+        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
+            rc = run.run_cloud(args, Path(td), "calc", "default", 9)
+    finally:
+        if saved_key is None:
+            del os.environ["ANTHROPIC_API_KEY"]
+        else:
+            os.environ["ANTHROPIC_API_KEY"] = saved_key
+    checks["run: a task run that crashes gives back its exit code"] = rc == 3
+def overall(*args, **kw):
+    try:
+        return verdict.judge(*args, **kw)["overall"]
+    except TypeError as e:  # a verdict.py that does not know the arguments
+        return f"TypeError: {e}"
+
+
+checks["verdict: a planned config with no result is not a PASS, though another passes"] = (
+    overall(summ(cfg("form/default", 3, 3)), base, 3, planned=["form/default", "calc/default"]) == "UNTRUSTED")
+checks["verdict: a config whose task run crashed is not a PASS"] = (
+    overall(summ(cfg("form/default", 3, 3)), base, 3, planned=["form/default"], exits={"form/default": 1}) == "UNTRUSTED")
+checks["verdict: no warm runs planned (--warm 0) is not a PASS"] = overall(summ(cfg("form/default", 0, 0)), base, 0) != "PASS"
+with tempfile.TemporaryDirectory() as td:
+    out = Path(td); (out / "tasks").mkdir()
+    (out / "meta.json").write_text(json.dumps({"preflight": {"repo": {"commit": "c3", "dirty": False}}, "model": "m1", "engine": "e",
+                                               "warm": 3, "planned": ["form/default"], "exits": {"form/default": 1}}))
+    r = subprocess.run([sys.executable, str(Path(__file__).parent / "summarize.py"), str(out), "--baseline", str(Path(td) / "none.json"),
+                        "--qally", "/nonexistent"], capture_output=True, text=True)
+    checks["summarize: a planned task that left no result is named, and the run does not pass"] = (
+        r.returncode != 0 and "NO_RESULT" in r.stdout and "exited 1" in r.stdout)
+
+# Second review of PR #18.
+checks["verdict: a config with no baseline that fails every warm run is not a PASS, though another passes"] = (
+    overall(summ(cfg("form/default", 3, 3), cfg("form/default:anthropic", 0, 3)), base, 3) == "FAIL")
+checks["verdict: a config with no baseline is held to every valid warm run succeeding"] = (
+    overall(summ(cfg("form/default:anthropic", 2, 3)), {"configs": {}}, 3) == "FAIL"
+    and overall(summ(cfg("form/default:anthropic", 3, 3)), {"configs": {}}, 3) == "NO_BASELINE")
+checks["verdict: a config with no baseline and too few valid runs is UNTRUSTED"] = (
+    overall(summ(cfg("form/default:anthropic", 1, 1)), {"configs": {}}, 3) == "UNTRUSTED")
+checks["verdict: a cold run that failed is not a PASS"] = (
+    overall(summ({**cfg("form/default", 3, 3), "cold": [{"ok": False, "valid": True, "wall_s": 9, "calls": 4}]}), base, 3) == "FAIL")
+try:
+    from bridge_task import outcome  # noqa: E402
+except ImportError:
+    outcome = None
+checks["bridge_task: a run that ends failed or timed out is not a success, though the app looks right"] = (
+    outcome is not None and outcome("failed", True, True, None) == (False, True)
+    and outcome("timeout", True, True, None) == (False, True) and outcome("done", True, True, None) == (True, True))
+try:
+    from bridge_task import belongs  # noqa: E402
+except ImportError:
+    belongs = None
+checks["bridge_task: an event of an earlier run does not end this one"] = (
+    belongs is not None and not belongs({"type": "stopped", "task": "qa1"}, "qa2") and belongs({"type": "done", "task": "qa2"}, "qa2"))
+checks["run: a task or agent name it does not know is refused before anything runs"] = (
+    refused_before_preflight("--tasks", "calc,fomr") and refused_before_preflight("--agents", "defualt"))
+with tempfile.TemporaryDirectory() as td:
+    (Path(td) / "tasks").mkdir(); (Path(td) / "tasks" / "runs.jsonl").write_text("{}\n")
+    checks["run: an --out that holds an earlier run's results is refused before anything runs"] = (
+        refused_before_preflight("--out", td))
+
+import summarize  # noqa: E402
+_click = lambda run, ok: {"run": run, "cold": run == 0, "ok": ok, "valid": True, "label": f"r{run}", "seed": run,
+                          "clicks_per_min": 147, "reaction_mean_ms": 397.0, "accuracy_pct": 98.7, "stop": None}
+try:
+    click_cfg = summarize.click_config([_click(0, False), _click(1, True), _click(2, True), _click(3, True)], "e")
+except AttributeError:
+    click_cfg = None
+checks["verdict: a click benchmark whose cold run failed is not a PASS (summarize's keys are the ones the verdict reads)"] = (
+    click_cfg is not None and overall(summ(click_cfg), base, 3) == "FAIL")
 
 for k, v in checks.items():
     print(("PASS " if v else "FAIL ") + k)
