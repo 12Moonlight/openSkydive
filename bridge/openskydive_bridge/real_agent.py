@@ -4,27 +4,32 @@ Nothing here can run without the computer-use library, so it is kept to
 wiring: every decision lives in a module that is tested without it.
 """
 
+import logging
 from typing import Any, Mapping
 
 from .agent_port import Authorize, OnEvent
 from .model_config import ModelSettings, from_env
-from .openjiuwen_shapes import AgentFailed, answer_text, call_arguments
+from .openjiuwen_shapes import AgentFailed, Call, answer_text, as_sent, read_call
 
 GATED_TOOL = "computer_use"
 KEYLESS = "not-needed"
 NOT_INSTALLED = "The computer-use agent is not installed"
 # With no outputs of its own, openJiuwen's records reach only the root logger and the scrubbed stderr.
 OPENJIUWEN_LOGS = {"output": [], "interface_output": [], "performance_output": []}
-REFUSED = "This step was not run on purpose. It was shown to the user. Continue with the next step, or finish if done."
+NO_RUN = "Not run: no task is running."
+UNREADABLE = "Not run: the arguments were not one JSON object with a code string. Send the call again."
+CHECK_FAILED = "Not run: openSkydive could not check this step. Write it another way, or finish."
+
+_LOG = logging.getLogger(__name__)
 
 
 def _ignore(kind: str, data: dict[str, Any]) -> None:
     """No run is listening."""
 
 
-async def _refuse(title: str, code: str) -> bool:
+async def _refuse(title: str, code: str) -> str | None:
     """No run is in charge, so nothing may be done."""
-    return False
+    return NO_RUN
 
 
 class RealAgent:
@@ -98,6 +103,20 @@ def send_openjiuwen_logs_to_root() -> None:
     configure_log_config(OPENJIUWEN_LOGS)
 
 
+async def screen(arguments: object, authorize: Authorize) -> Call | str:
+    """The call to run, as it was checked, or the note the model is told in its place."""
+    try:
+        call = read_call(arguments)
+        if call is None:
+            return UNREADABLE
+        note = await authorize(call.title, call.code)
+    # openJiuwen logs a rail's error and runs the call anyway, so a check that fails must refuse it here.
+    except Exception:
+        _LOG.exception("The check before a computer_use call failed")
+        return CHECK_FAILED
+    return call if note is None else note
+
+
 def _authorize_rail(authorize: Authorize):
     """A rail that asks before each computer_use call and skips a refused one."""
     from openjiuwen.core.foundation.llm import ToolMessage
@@ -108,13 +127,17 @@ def _authorize_rail(authorize: Authorize):
             inputs = ctx.inputs
             if not isinstance(inputs, ToolCallInputs) or inputs.tool_name != GATED_TOOL:
                 return
-            if await authorize(*call_arguments(inputs.tool_args)):
+            outcome = await screen(inputs.tool_args, authorize)
+            if isinstance(outcome, Call):
+                # openJiuwen runs these in place of the arguments it was sent, which it would repair if broken.
+                inputs.tool_args = as_sent(outcome, inputs.tool_args)
                 return
+            note = outcome
             # The shared rail contract for rejecting a call: the tool body is
             # skipped and the model is given this result in its place.
             call_id = str(getattr(inputs.tool_call, "id", "") or "")
             ctx.extra["_skip_tool"] = True
-            inputs.tool_result = {"error": REFUSED}
-            inputs.tool_msg = ToolMessage(content=REFUSED, tool_call_id=call_id)
+            inputs.tool_result = {"error": note}
+            inputs.tool_msg = ToolMessage(content=note, tool_call_id=call_id)
 
     return AuthorizeRail()

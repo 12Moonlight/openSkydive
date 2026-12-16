@@ -6,6 +6,7 @@ import pytest
 from openskydive_bridge.fake_agent import FakeAgent
 from openskydive_bridge.preamble import mode_preamble
 from openskydive_bridge.protocol import Event, parse_command
+from openskydive_bridge.scope import EveryApp, OneApp
 from openskydive_bridge.session import Session
 
 READ = ("Reading the window", "app.read()")
@@ -38,11 +39,14 @@ def event(kind, **fields):
 class Overlay:
     """Stands where the app does: sends commands and collects the events."""
 
-    def __init__(self, agent, confirm=True, confirm_all=False, keys_timeout=1.0, hands_off=None, watch_every=0.005):
+    def __init__(
+        self, agent, confirm=True, confirm_all=False, keys_timeout=1.0, hands_off=None, watch_every=0.005, scope=EveryApp()
+    ):
         self.events = []
         self.session = Session(
             agent,
             self.events.append,
+            scope=scope,
             confirm=confirm,
             confirm_all=confirm_all,
             keys_timeout=keys_timeout,
@@ -485,7 +489,7 @@ def press_keys_then_report(order):
 
     async def run(on_event, authorize):
         title, code = PRESS_ESC
-        assert await authorize(title, code)
+        assert await authorize(title, code) is None
         order.append("allowed")
         on_event("tool_call", {"name": "computer_use", "arguments": {"title": title, "code": code}})
         on_event("tool_result", {"name": "computer_use", "result": {}})
@@ -518,7 +522,7 @@ async def test_a_step_that_presses_keys_goes_ahead_when_the_app_never_answers():
 
 async def test_esc_is_handed_back_before_the_run_ends():
     async def run(on_event, authorize):
-        assert await authorize(*PRESS_ESC)
+        assert await authorize(*PRESS_ESC) is None
         return "Pressed and finished without a result event"
 
     overlay = Overlay(Scripted(run), keys_timeout=0.01)
@@ -757,3 +761,64 @@ async def test_only_guide_mode_offers_an_allowed_call_as_a_spot_to_circle(mode, 
     finally:
         session_module.Run.pointed = real
     assert offered == shown
+
+
+MAIL = OneApp("Mail")
+PRIVATE_SCRIPT = [
+    ("Read Mail", 'computer.app("Mail").read()'),
+    ("Look at the screen", "computer.read()"),
+    ("Read Safari", 'computer.app("Safari").read()'),
+]
+
+
+@pytest.mark.parametrize("mode", ["act", "dry", "guide"])
+async def test_private_mode_runs_and_shows_only_the_steps_that_keep_to_the_shared_app(mode):
+    overlay = Overlay(FakeAgent(PRIVATE_SCRIPT), scope=MAIL)
+    await overlay.start(mode=mode)
+    await overlay.until("done")
+    assert [e.fields["title"] for e in overlay.of("step")] == ["Read Mail"]
+    assert not overlay.of("guide")
+    assert overlay.of("done")[0].fields["summary"] == "Finished 1 of 3 steps"
+
+
+async def test_private_mode_tells_the_model_which_app_it_may_use_on_every_turn():
+    agent = Scripted(plays(), plays())
+    overlay = Overlay(agent, scope=MAIL)
+    await overlay.start()
+    await overlay.until("done")
+    await overlay.send("follow_up", task="t1", text="Now reply")
+    await overlay.until("done", 2)
+    assert [query for query, _ in agent.conversations] == [
+        MAIL.instructions(acting("Export this report")), MAIL.instructions(acting("Now reply")),
+    ]
+
+
+def asks(*calls, into):
+    async def run(on_event, authorize):
+        for title, code in calls:
+            into.append(await authorize(title, code))
+        return "done"
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [("act", 'Private mode shares only "Mail"'), ("dry", "dry run"), ("guide", "being guided")],
+)
+async def test_the_model_hears_why_a_step_did_not_run(mode, reason):
+    notes = []
+    calls = [("Read Mail", 'computer.app("Mail").read()'), ("Click on screen", "computer.click(at=(1, 2))")]
+    overlay = Overlay(Scripted(asks(*calls, into=notes)), scope=MAIL)
+    await overlay.start(mode=mode)
+    await overlay.until("done")
+    assert notes[0] is None
+    assert reason in notes[1]
+
+
+async def test_a_step_outside_the_shared_app_is_explained_to_the_model_with_the_app_to_use():
+    notes = []
+    overlay = Overlay(Scripted(asks(("Look at the screen", "computer.read()"), into=notes)), scope=MAIL)
+    await overlay.start(mode="dry")
+    await overlay.until("done")
+    assert notes == [MAIL.refusal("computer.read()")]
