@@ -7,7 +7,7 @@ authors:
     family-names: Yuan
   - given-names: Hongxing
     family-names: Wang
-abstract: "openSkydive is a desktop overlay for macOS and Windows that runs a computer-use agent in your apps and shows each step while it works."
+abstract: "openSkydive is a desktop overlay for macOS, Windows and Linux that runs a computer-use agent in your apps and shows each step while it works."
 version: 0.1.0
 license: Apache-2.0
 repository-code: "https://github.com/ThinkFlowLab/openSkydive"

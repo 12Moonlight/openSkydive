@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds build/runtime: a portable CPython 3.12 with computer-use (and its macOS helper, Jiuwen CUA.app)
-# and the bridge's dependencies installed into it. build-dmg.sh copies it into the app, so the
-# installed app runs the agent without a checkout.
+# Builds build/runtime: a portable CPython 3.12 with computer-use (and its native helper: Jiuwen CUA.app on
+# macOS, the AT-SPI driver on Linux) and the bridge's dependencies installed into it. build-dmg.sh and
+# build-linux.sh put it into the app, so the installed app runs the agent without a checkout.
 # Usage: scripts/bundle-runtime.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,7 +29,8 @@ echo "Building the computer-use wheel (its Swift helper and Rust reader)."
 rm -rf "$BUILD/wheels"
 (
   cd "$CU_DIR"
-  uv venv -q --clear --python 3.12 .build/venv
+  # The Linux driver is staged with pip, which a venv has only when seeded.
+  uv venv -q --clear --seed --python 3.12 .build/venv
   uv pip install -q --python .build/venv --group build -r pyproject.toml
   uv run -q --no-project --python .build/venv python -m build --wheel --no-isolation --outdir "$BUILD/wheels"
 )
