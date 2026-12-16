@@ -71,9 +71,9 @@ class SetupFollowsTheRef(unittest.TestCase):
         self.home = self.tmp / "home"
         self.home.mkdir()
 
-    def setup(self, *args: str) -> subprocess.CompletedProcess:
+    def setup(self, *args: str, extra_env: "dict | None" = None) -> subprocess.CompletedProcess:
         env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}",
-               "COMPUTER_USE_PYTHON": "true"}  # the Linux AT-SPI check passes
+               "COMPUTER_USE_PYTHON": "true", **(extra_env or {})}  # the Linux AT-SPI check passes
         return subprocess.run(["bash", str(self.root / "scripts" / "setup-agent.sh"), *args], env=env,
                               capture_output=True, text=True)
 
@@ -118,6 +118,128 @@ class SetupFollowsTheRef(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(git("rev-parse", "HEAD", cwd=mine), self.v2)
         self.assertIn("using it as it is", r.stdout)
+
+    # Review of the PR that pinned the commit: changes of the user's own must never be lost, and a
+    # checkout named by hand is used as it is.
+
+    def test_a_hand_edit_beside_the_swift_patch_is_kept_and_the_checkout_not_moved(self):
+        subprocess.run(["git", "clone", "-q", str(self.upstream), str(self.default_dir)], check=True)
+        unit = self.default_dir / "os_adapter/macos/Sources/Control/NativeElementPointerUnit.swift"
+        mine = unit.read_text().replace("private var", "var") + "// my own line\n"
+        unit.write_text(mine)
+        r = self.setup()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("changes of its own", r.stderr)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.default_dir), self.v2)
+        self.assertEqual(unit.read_text(), mine)
+
+    def test_a_hand_edit_of_the_swift_file_alone_is_kept_and_the_checkout_not_moved(self):
+        subprocess.run(["git", "clone", "-q", str(self.upstream), str(self.default_dir)], check=True)
+        unit = self.default_dir / "os_adapter/macos/Sources/Control/NativeElementPointerUnit.swift"
+        mine = unit.read_text() + "// my own line\n"
+        unit.write_text(mine)
+        r = self.setup()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.default_dir), self.v2)
+        self.assertEqual(unit.read_text(), mine)
+
+    def test_a_git_worktree_named_by_hand_is_used_as_it_is(self):
+        clone = self.tmp / "clone"
+        subprocess.run(["git", "clone", "-q", str(self.upstream), str(clone)], check=True)
+        mine = self.tmp / "mine"
+        git("worktree", "add", "-q", "--detach", str(mine), self.v2, cwd=clone)
+        self.assertTrue((mine / ".git").is_file())
+        r = self.setup(str(mine))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=mine), self.v2)
+        self.assertIn("using it as it is", r.stdout)
+
+    def test_a_folder_that_is_not_a_checkout_and_not_empty_is_left_alone(self):
+        mine = self.tmp / "mine"
+        mine.mkdir()
+        (mine / "notes.txt").write_text("mine\n")
+        r = self.setup(str(mine))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not a git checkout", r.stderr)
+        self.assertEqual(sorted(p.name for p in mine.iterdir()), ["notes.txt"])
+
+    # Second review: a failed first fetch must not leave setup stuck, commits of the user's own
+    # must not be left behind, and a relative path means the same folder throughout.
+
+    def point_ref_at(self, commit: str) -> None:
+        (self.root / "scripts" / "computer-use.ref").write_text(f"repo={self.upstream}\nref={commit}\n")
+
+    def test_a_first_fetch_that_fails_leaves_nothing_that_stops_the_next_setup(self):
+        good = (self.root / "scripts" / "computer-use.ref").read_text()
+        (self.root / "scripts" / "computer-use.ref").write_text(f"repo={self.tmp / 'nowhere'}\nref={self.v1}\n")
+        self.assertNotEqual(self.setup().returncode, 0)
+        (self.root / "scripts" / "computer-use.ref").write_text(good)
+        r = self.setup()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.default_dir), self.v1)
+
+    def commit_in(self, checkout: Path) -> str:
+        (checkout / "mine.txt").write_text("mine\n")
+        git("add", "mine.txt", cwd=checkout)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "mine", cwd=checkout)
+        return git("rev-parse", "HEAD", cwd=checkout)
+
+    def test_a_commit_of_the_users_own_in_the_default_checkout_keeps_it_from_moving(self):
+        self.assertEqual(self.setup().returncode, 0)
+        mine = self.commit_in(self.default_dir)
+        self.point_ref_at(self.v2)
+        r = self.setup()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("commits of its own", r.stderr)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.default_dir), mine)
+
+    def test_a_commit_of_the_users_own_on_an_older_clone_keeps_it_from_moving(self):
+        subprocess.run(["git", "clone", "-q", str(self.upstream), str(self.default_dir)], check=True)
+        mine = self.commit_in(self.default_dir)
+        r = self.setup()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("commits of its own", r.stderr)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.default_dir), mine)
+
+    def test_a_default_checkout_made_by_setup_moves_when_the_ref_changes(self):
+        self.assertEqual(self.setup().returncode, 0)
+        self.point_ref_at(self.v2)
+        r = self.setup()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.default_dir), self.v2)
+
+    def test_a_default_checkout_an_earlier_setup_made_moves_when_the_ref_changes(self):
+        self.assertEqual(self.setup().returncode, 0)
+        git("update-ref", "-d", "refs/openskydive/setup/head", cwd=self.default_dir)  # as before this mark
+        self.point_ref_at(self.v2)
+        r = self.setup()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.default_dir), self.v2)
+
+    def test_a_relative_folder_is_the_same_folder_for_git_and_for_the_install(self):
+        work = self.tmp / "work"
+        work.mkdir()
+        log = self.tmp / "uv.log"
+        (self.bin / "uv").write_text(f'#!/bin/sh\necho "$PWD $*" >> "{log}"\nexit 0\n')
+        env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}", "COMPUTER_USE_PYTHON": "true"}
+        r = subprocess.run(["bash", str(self.root / "scripts" / "setup-agent.sh"), "cu"], cwd=work, env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=work / "cu"), self.v1)
+        self.assertIn(f"-e {work.resolve() / 'cu'}[agent]", log.read_text())
+
+    def test_a_checkout_that_fails_after_writing_its_files_says_so_and_the_next_setup_goes_on(self):
+        hooks = self.tmp / "hooks"
+        hooks.mkdir()
+        (hooks / "post-checkout").write_text("#!/bin/sh\nexit 1\n")
+        (hooks / "post-checkout").chmod(0o755)
+        failing = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": str(hooks)}
+        r = self.setup(extra_env=failing)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("failed", r.stderr)
+        r = self.setup()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.default_dir), self.v1)
 
 
 if __name__ == "__main__":

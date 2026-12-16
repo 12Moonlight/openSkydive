@@ -8,6 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CU_DIR="${1:-$HOME/.openskydive/computer-use}"
+case "$CU_DIR" in /*) ;; *) CU_DIR="$PWD/$CU_DIR" ;; esac  # the same folder after cd bridge below
 cu_value() { sed -n "s/^$1=//p" "$ROOT/scripts/computer-use.ref"; }
 CU_REPO="$(cu_value repo)"
 CU_REF="$(cu_value ref)"
@@ -25,27 +26,70 @@ if [ "$(uname)" = "Linux" ]; then
   }
 fi
 
+# Setup marks the commit it checked out, so commits made on top of it are known as the user's own.
+SETUP_MARK="refs/openskydive/setup/head"  # --glob below adds /* to refs/openskydive/setup
 fetch_ref() {
-  git -C "$CU_DIR" fetch -q --depth 1 "$CU_REPO" "$CU_REF"
-  git -C "$CU_DIR" checkout -q FETCH_HEAD
+  git -C "$CU_DIR" fetch -q --depth 1 "$CU_REPO" "$CU_REF" &&
+    git -C "$CU_DIR" checkout -q FETCH_HEAD &&
+    git -C "$CU_DIR" update-ref "$SETUP_MARK" HEAD
 }
-if [ ! -d "$CU_DIR/.git" ]; then
+# Commits reachable from HEAD but from no remote branch and from no commit setup checked out.
+# A checkout an earlier setup made has no mark, but its FETCH_HEAD is the commit it fetched.
+own_commits() {
+  fetched="$(git -C "$CU_DIR" rev-parse -q --verify FETCH_HEAD)"
+  [ -n "$(git -C "$CU_DIR" rev-list -n 1 HEAD --not --remotes --glob=refs/openskydive/setup $fetched)" ]
+}
+# The Swift file differs from the commit checked out by patch-computer-use.sh's edit and nothing else.
+patched_only() {
+  git -C "$CU_DIR" diff --cached --quiet -- "$POINTER_UNIT" &&
+    git -C "$CU_DIR" show "HEAD:$POINTER_UNIT" | "$ROOT/scripts/patch-computer-use.sh" --filter | cmp -s - "$CU_DIR/$POINTER_UNIT"
+}
+own_changes() {
+  [ -n "$(git -C "$CU_DIR" status --porcelain --untracked-files=no -- . ":(exclude)$POINTER_UNIT")" ] && return 0
+  [ -z "$(git -C "$CU_DIR" status --porcelain --untracked-files=no -- "$POINTER_UNIT")" ] && return 1
+  ! patched_only
+}
+# A git worktree's .git is a file, so -e and not -d.
+if [ ! -e "$CU_DIR/.git" ]; then
+  if [ -d "$CU_DIR" ] && [ -n "$(ls -A "$CU_DIR")" ]; then
+    echo "$CU_DIR is not a git checkout and is not empty, so computer-use is not fetched into it." >&2
+    echo "Name an empty folder or a computer-use checkout." >&2
+    exit 1
+  fi
+  [ -d "$CU_DIR" ] && made_dir=0 || made_dir=1
   mkdir -p "$CU_DIR"
   git init -q "$CU_DIR"
-  fetch_ref
+  if ! fetch_ref; then
+    if git -C "$CU_DIR" rev-parse -q --verify HEAD >/dev/null; then
+      # Checked out, then failed (a hook, say): the next setup goes on from here.
+      echo "Checking out computer-use ${CU_REF:0:7} into $CU_DIR failed. Run setup again, or remove it to start over." >&2
+    else
+      # Nothing checked out: remove the empty repository, which would stop every later setup.
+      rm -rf "$CU_DIR/.git" || echo "Could not remove $CU_DIR/.git; remove it by hand." >&2
+      if [ "$made_dir" = 1 ]; then rmdir "$CU_DIR" 2>/dev/null || true; fi
+      echo "Fetching computer-use ${CU_REF:0:7} from $CU_REPO failed." >&2
+    fi
+    exit 1
+  fi
+elif ! git -C "$CU_DIR" rev-parse -q --verify HEAD >/dev/null; then
+  # A checkout with no commit yet, as an earlier fetch that failed could leave: nothing in it to keep.
+  fetch_ref || { echo "Fetching computer-use ${CU_REF:0:7} from $CU_REPO failed." >&2; exit 1; }
 elif [ "$(git -C "$CU_DIR" rev-parse HEAD)" != "$CU_REF" ]; then
   if [ $# -gt 0 ]; then
     echo "Note: $CU_DIR is not at computer-use ${CU_REF:0:7}, the commit openSkydive is tested with; using it as it is."
-  elif [ -n "$(git -C "$CU_DIR" status --porcelain --untracked-files=no -- . ":(exclude)$POINTER_UNIT")" ]; then
-    echo "$CU_DIR has changes of its own, so it is not moved to computer-use ${CU_REF:0:7}." >&2
+  elif own_changes || own_commits; then
+    what="changes"
+    own_changes || what="commits"
+    echo "$CU_DIR has $what of its own, so it is not moved to computer-use ${CU_REF:0:7}." >&2
     echo "Keep them by passing it: scripts/setup-agent.sh $CU_DIR; or remove it to start over." >&2
     exit 1
   else
     echo "Moving $CU_DIR to computer-use ${CU_REF:0:7}, the commit openSkydive is tested with."
-    git -C "$CU_DIR" checkout -q -- "$POINTER_UNIT" 2>/dev/null || true  # patched again below
+    git -C "$CU_DIR" checkout -q -- "$POINTER_UNIT"  # only patch-computer-use.sh's edit; patched again below
     fetch_ref
   fi
 fi
+[ "$(git -C "$CU_DIR" rev-parse HEAD)" = "$CU_REF" ] && git -C "$CU_DIR" update-ref "$SETUP_MARK" HEAD
 
 cd "$ROOT/bridge"
 [ -d .venv ] || uv venv --python 3.12
