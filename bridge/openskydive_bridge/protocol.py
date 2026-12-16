@@ -65,8 +65,9 @@ class StepAnswer:
     note: str = ""
 
 
-def encode_event(event: Event) -> str:
-    return json.dumps({"dir": "event", "type": event.type, **event.fields}, ensure_ascii=False, separators=(",", ":"))
+def encode_event(event: Event, scrub: Callable[[str], str]) -> str:
+    fields = {name: scrub(value) if isinstance(value, str) else value for name, value in event.fields.items()}
+    return json.dumps({"dir": "event", "type": event.type, **fields}, ensure_ascii=False, separators=(",", ":"))
 
 
 def encode_reply(answer: StepAnswer) -> str:

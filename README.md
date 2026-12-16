@@ -264,6 +264,12 @@ provider through its OpenAI-compatible endpoint.
 | LM Studio, on this computer | none |
 | Custom OpenAI-compatible URL | `OPENSKYDIVE_API_BASE`, and `OPENSKYDIVE_API_KEY` if it needs one |
 
+Error text in the overlay, in History and in the bridge's log shows `[redacted]` in place of a key. The bridge
+replaces the value of each variable above (8 characters or longer), and anything shaped like a key: a value of 16
+or more characters, with a digit, after `Bearer`, after `sk-`, or after a name such as `key`, `apikey`, `api_key`,
+`x-api-key` or `access_token` followed by `=` or `:`. It also replaces the password in a
+`user:password@` URL. openJiuwen writes no log files of its own; its log lines go to the bridge's log.
+
 ## Appearance
 
 Settings → Appearance: **Top pill** (default), **Menu bar popover** (opens under the tray icon), or **Mascot**
