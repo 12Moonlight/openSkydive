@@ -1,0 +1,32 @@
+{
+ "written": "2026-12-16T12:10:46Z",
+ "rules": {
+  "slower_pct": 30.0,
+  "more_calls": 2,
+  "accuracy_drop_points": 5.0,
+  "valid_share": 0.5
+ },
+ "configs": {
+  "calc/default": {
+   "success": 1.0,
+   "warm_ok": 3,
+   "warm_valid": 3,
+   "wall_s": 13.35,
+   "calls": 4,
+   "commit": "fce3fc12817ed65022dcaef8c5553999f25c0e92",
+   "model": "claude-sonnet-5-5",
+   "source": "qa/live/results/mainfix-run1"
+  },
+  "form/default": {
+   "success": 1.0,
+   "warm_ok": 3,
+   "warm_valid": 3,
+   "wall_s": 14.65,
+   "calls": 6,
+   "commit": "fce3fc12817ed65022dcaef8c5553999f25c0e92",
+   "model": "claude-sonnet-5-5",
+   "source": "qa/live/results/mainfix-run1"
+  }
+ },
+ "previous_written": "2026-12-16T11:28:26Z"
+}
