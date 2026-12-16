@@ -255,7 +255,7 @@ const TAKES_REQUEST: readonly Phase[] = ["prompt", "done", "failed"];
 function placeholder(state: OverlayState): string {
   if (isRunning(state.phase)) return "Working… Stop it to change course";
   if (state.phase !== "prompt") return "Follow up";
-  return state.micOn ? "Say or type what to do" : "Type what to do (mic is off)";
+  return state.micOn ? "Say or type what to do" : "Type what to do (mic is off, click the mic to turn it on)";
 }
 
 /** The whole task: the input on top, then the conversation so far, the steps and the answer. */

@@ -7,6 +7,7 @@ let root: HTMLElement;
 let intents: Intent[];
 let show: (state: OverlayState) => void;
 
+const MIC_OFF = "Type what to do (mic is off, click the mic to turn it on)";
 const state = (inputs: OverlayInput[]): OverlayState => inputs.reduce(reduce, initialState());
 const started: OverlayInput[] = [
   { type: "ui/open" },
@@ -45,7 +46,13 @@ describe("prompt", () => {
 
   it("says the mic is off when it is", () => {
     show(state([{ type: "ui/open" }, { type: "ui/toggleMic" }]));
-    expect(root.querySelector("input")?.placeholder).toBe("Type what to do (mic is off)");
+    expect(root.querySelector("input")?.placeholder).toBe(MIC_OFF);
+  });
+
+  it("says the mic is off in the same words whatever the mic shortcut is", () => {
+    const rebound = keyLabels({ ...defaultBindings("windows"), mic: "Ctrl+Shift+M" }, "windows");
+    createView(root, () => {}, () => rebound)(state([{ type: "ui/open" }, { type: "ui/toggleMic" }]));
+    expect(root.querySelector("input")?.placeholder).toBe(MIC_OFF);
   });
 
   it("submits the typed text on Enter", () => {
