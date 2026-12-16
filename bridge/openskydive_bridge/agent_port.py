@@ -4,6 +4,7 @@ from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
 
 OnEvent = Callable[[str, dict[str, Any]], None]
 # Resolves to why the call may not run, which the model is told, or None to run it.
+# Called with (title, code); the bridge's Authorizer also takes risky=True for a step the agent marks risky.
 Authorize = Callable[[str, str], Awaitable[str | None]]
 
 
@@ -27,3 +28,7 @@ class AgentPort(Protocol):
     async def close(self) -> None:
         """Let go of whatever the agent holds; called once when the bridge ends."""
         ...
+
+
+# An agent may also have ``steer(text) -> bool``: take a new instruction while ``run`` is going,
+# without ending it. False (or no such method) means it cannot, and the session starts over.

@@ -1,6 +1,7 @@
 """What the model is told about a mode in which it must not act."""
 
 from .protocol import MODES
+from .restart import PROMPT as RESTART_PROMPT
 
 _GUIDE = (
     "You are guiding the user, so you must not act. Look at the screen first. Then perform each step "
@@ -21,7 +22,8 @@ _DRY = (
 _ACT = (
     "Give each computer_use call a short imperative title that says what it does. "
     "If a step sends, deletes, removes, empties, pays, buys, purchases, submits, posts, publishes "
-    "or transfers something, or types a password or passcode, start its title with that word, "
+    "or transfers something, or types a password or passcode, start its title with that English word, "
+    "even when the rest of the title is in another language, "
     'such as "Send the reply to Mara" or "Delete the old drafts". '
     # The gate asks before any step that takes over the mouse and keyboard (gate.takes_over_input).
     "Use App and Element calls, such as app.element(...).click() or app.type_text(...), wherever they work: "
@@ -32,11 +34,17 @@ _ACT = (
     "computer.click or computer.drag has put it there."
 )
 # The agent's own instructions are in English; this keeps a non-English request answered in its language.
+# It comes last, right before the request: placed first, with the restart paragraph after it, an English
+# request got French or Spanish titles in about a third of model calls (offline, 12-16: 6 of 20; 0 of 20
+# with it last, and a Chinese request still titled in Chinese 10 of 10).
 _LANGUAGE = (
-    "Write every title and reply in the same language as the request below, "
-    "even where your other instructions use another language. "
+    " Write every title and reply in the same language as the request below, "
+    "even where your other instructions use another language."
 )
-_PREAMBLES = {"act": _LANGUAGE + _ACT, "dry": _LANGUAGE + _DRY, "guide": _LANGUAGE + _GUIDE}
+# Both agents keep one driver connection, which loses an app that quit or restarted (restart.py).
+_RESTART = " " + RESTART_PROMPT
+_PREAMBLES = {"act": _ACT + _RESTART + _LANGUAGE, "dry": _DRY + _RESTART + _LANGUAGE,
+              "guide": _GUIDE + _RESTART + _LANGUAGE}
 assert set(_PREAMBLES) == set(MODES)
 
 

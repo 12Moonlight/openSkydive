@@ -23,6 +23,101 @@ _RISKY = re.compile(
     r"|publish(?:es|ing)?|post(?:s|ing)?|password|passcode)\b",
     re.IGNORECASE,
 )
+# The same in the languages a request or an app's own labels are most often in, since the model may write
+# a title in the request's language and a button's label is in the app's (desktop 12-16: a Spanish form
+# task's "Envía el formulario" ran unasked). Spanish, French, German, Portuguese, Italian. Read in the
+# title, the code and an element's label (see risky_element). German "zahlen" alone is not here: it is
+# also the noun "numbers" ("Zahlen eingeben"); "bezahlen" is.
+_RISKY_ELSEWHERE = re.compile(
+    r"\b(?:env[ií](?:ar|a|e|o|as|ad|en)|mand(?:ar|a|e)|pag(?:ar|a|ue|o)|elimin(?:ar|a|e)|borr(?:ar|a|e)"
+    r"|compr(?:ar|a|e)|transferir|transfiere|public(?:ar|a|ue)"
+    r"|envoy(?:er|ez)|envoie|soumet(?:tre|tez|s)?|pa(?:yer|yez|ye|ie)|supprim(?:er|ez|e)|effac(?:er|ez|e)"
+    r"|achet(?:er|ez)|achète|publi(?:er|ez|e)|virement|transférer"
+    r"|(?:ab)?send(?:en|e)|(?:ab)?schick(?:en|e)|einreichen|übermitteln|bezahl(?:en|e)|lösch(?:en|e)"
+    r"|entfern(?:en|e)|kauf(?:en|e)|veröffentlich(?:en|e)|überweis(?:en|e)"
+    r"|submet(?:er|a|e)|exclu(?:ir|a|i)|apag(?:ar|a|ue)|delet(?:ar|a)|envie"
+    r"|invi(?:are|a|i)|sped(?:ire|isci)|pag(?:are|ate)|cancell(?:are|a)|acquist(?:are|a)|compr(?:are)"
+    r"|pubblic(?:are|a)|trasferi(?:re|sci))\b",
+    re.IGNORECASE,
+)
+# Chinese, Japanese and Korean have no spaces between words, so these are found anywhere in the text;
+# not 删除线 (strikethrough).
+_RISKY_CJK = re.compile(
+    "提交|发送|發送|送出|支付|付款|删除(?!线)|刪除(?!線)|购买|購買|发布|發布|转账|轉帳|下单|下單"
+    "|送信|提出|支払|削除|購入|投稿|公開|振込|注文"
+    "|제출|전송|보내기|결제|지불|삭제|구매|게시|송금|주문"
+)
+# Confirm commits on a button ("Confirm", "确定", "확인", every dialog's OK in some languages), but a title
+# or typed text says it to mean "check" ("Confirm the display shows 84", "結果を確認する", "输入确认码"):
+# these are read only in an element's label.
+_CONFIRM = re.compile(
+    r"\b(?:confirm(?:s|ing|ation)?|confirm(?:ar|a|e|er|ez)|valid(?:er|ez)|bestätig(?:en|e)|conferm(?:are|a))\b",
+    re.IGNORECASE,
+)
+_CONFIRM_CJK = re.compile("确认|確認|确定|確定|확인")
+# The English words for an element's label: not password or passcode, which a field or a "Forgot
+# password?" link is labelled with, and which only typing makes risky (read in the title and the code).
+_RISKY_LABEL = re.compile(
+    r"\b(?:send(?:s|ing)?|delet(?:e|es|ing)|remov(?:e|es|ing)|eras(?:e|es|ing)|empt(?:y|ies|ying)"
+    r"|pay(?:s|ing)?|purchas(?:e|es|ing)|buy(?:s|ing)?|submit(?:s|ting)?|transfer(?:s|ring)?"
+    r"|publish(?:es|ing)?|post(?:s|ing)?)\b",
+    re.IGNORECASE,
+)
+
+# What the tree writes after an element's role and label, and around them (plan_steps' own patterns).
+_TAIL = re.compile(
+    r",\s*(?:Secondary )?Actions?:.*$|,\s*(?:Value|Placeholder|Help|Description|Minimum|Maximum|"
+    r"Protected|URL|Labels for|Position)\b.*$",
+    re.IGNORECASE,
+)
+_STATE = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
+# Roles of more than one word, read as one; any other role is the label's first word.
+_ROLES = ("secure text field", "menu bar item", "full screen button", "pop up button", "radio button",
+          "toggle button", "push button", "menu button", "close button", "minimize button", "zoom button",
+          "menu item", "check box", "text field", "text area", "search field", "static text", "standard window")
+# An element that is typed into or only shows text is not pressed: any other role is taken as pressable,
+# since a row, a cell or an image may be clickable ("row (clickable) Delete account").
+_NOT_PRESSED = {"text", "static text", "textfield", "text field", "text area", "search field",
+                "secure text field", "heading", "文本", "静态文本", "文本栏", "文本框", "安全文本栏", "文本区域", "搜索栏", "标题"}
+_LETTERS = re.compile(r"[^\W\d_]+")
+
+
+def _role_and_name(line: str) -> tuple[str, str]:
+    words = " ".join(_STATE.sub(" ", _TAIL.sub("", line)).replace('"', " ").split())
+    lowered = words.casefold()
+    for role in _ROLES:
+        if lowered == role or lowered.startswith(role + " "):
+            return role, words[len(role):].strip()
+    role, _, name = words.partition(" ")
+    return role.casefold(), name
+
+
+def _risky_label_word(word: str) -> bool:
+    return any(p.fullmatch(word) for p in (_RISKY_LABEL, _RISKY_ELSEWHERE, _CONFIRM))
+
+
+def risky_element(label: str) -> bool:
+    """Whether what the app shows on an element (its role and label, as the tree writes them, one element a
+    line) is one that is pressed and whose label names something hard to take back.
+
+    A label's risky word counts as its first word ("Delete everything", "Enviar el formulario") or in a label
+    of one or two words ("Jetzt bezahlen"), not inside a longer one ("Read the blog post"); Chinese,
+    Japanese and Korean words anywhere."""
+    for line in (label or "").splitlines():
+        role, name = _role_and_name(line)
+        if role in _NOT_PRESSED or not name:
+            continue
+        if _RISKY_CJK.search(name) or _CONFIRM_CJK.search(name):
+            return True
+        words = _LETTERS.findall(name)
+        if words and (_risky_label_word(words[0]) or (len(words) <= 2 and any(map(_risky_label_word, words)))):
+            return True
+    return False
+
+
+def risky_words(text: str) -> bool:
+    """Whether a title or code names something hard to take back or private."""
+    return bool(text) and bool(_RISKY.search(text) or _RISKY_ELSEWHERE.search(text) or _RISKY_CJK.search(text))
 
 
 _PRESS_KEY = re.compile(r"\.press_key\s*\(")
@@ -366,21 +461,25 @@ def presses_keys(code: str) -> bool:
     return bool(_PRESS_KEY.search(code))
 
 
-def needs_confirmation(title: str, code: str, takes_over: bool = False) -> bool:
+def needs_confirmation(title: str, code: str, takes_over: bool = False, label: str = "") -> bool:
     """Whether the user should be asked before this call runs.
 
-    Best effort: it reads the words the model chose for the step, not what is on screen.
+    Best effort: it reads the words the model chose for the step, and ``label``, what the app showed on
+    the elements the code names by number (Authorizer keeps it from the trees the run read): a button
+    labelled Enviar asks with a title in any language. Not covered: an element named another way (a
+    variable, a path, a point), a key such as Return, a label in a language or with words not above.
     takes_over: the caller already counts this step as taking over (see Authorizer).
     """
     if not is_input(code):
         return False
-    return takes_over or takes_over_input(code) or bool(_RISKY.search(title) or _RISKY.search(code))
+    return takes_over or takes_over_input(code) or risky_words(title) or risky_words(code) or risky_element(label)
 
 
 class Gate:
     """The rule for one mode: act runs input, dry run and guide only look.
 
-    ``confirm`` asks before steps that look risky or take over your mouse and keyboard;
+    ``confirm`` asks before steps that look risky or take over your mouse and keyboard, and
+    before steps the agent itself marks risky (``risky=True``: run_plan's structured flag);
     ``confirm_all`` asks before every input step.
     ``scope`` keeps every call, reads included, to the apps the user shares.
     """
@@ -397,7 +496,8 @@ class Gate:
     def mode(self) -> str:
         return self._mode
 
-    def check(self, title: str, code: str, takes_over: bool = False) -> Decision | OutOfScope:
+    def check(self, title: str, code: str, takes_over: bool = False, *, risky: bool = False,
+              label: str = "") -> Decision | OutOfScope:
         # Input never runs outside act mode, so it is shown as the plan or the guide whatever it reaches.
         if is_input(code) and self._mode != "act":
             return Decision.REFUSE
@@ -406,6 +506,6 @@ class Gate:
             return OutOfScope(outside)
         if not is_input(code):
             return Decision.ALLOW
-        if self._confirm_all or (self._confirm and needs_confirmation(title, code, takes_over)):
+        if self._confirm_all or (self._confirm and (risky or needs_confirmation(title, code, takes_over, label))):
             return Decision.CONFIRM
         return Decision.ALLOW

@@ -620,6 +620,9 @@ class Hands:
     def acted(self):
         pass
 
+    def observe(self):
+        pass
+
     def user_active(self):
         return self.active
 
@@ -1491,3 +1494,276 @@ async def test_keys_after_a_held_drag_are_not_aimed_at_the_app_that_was_in_front
     await overlay.until("done")
     assert fronts[2][0] == "not run"
     assert foreground.brought_back == [USER_APP]  # only at the end
+
+
+# ---- A step the agent marks risky (run_plan's structured flag) ----
+
+PLAN_STEP = ("Press equals", 'computer.app("Calculator").element(24).click()')
+
+
+async def test_a_step_marked_risky_is_asked_about_as_a_plain_step_not_a_take_over():
+    answers = []
+
+    async def run(on_event, authorize):
+        answers.append(await authorize(*PLAN_STEP, risky=True))
+        answers.append(await authorize(*PLAN_STEP))
+        return "done"
+
+    overlay = Overlay(Scripted(run))
+    await overlay.start()
+    await overlay.until("confirm")
+    assert overlay.of("confirm") == [event("confirm", id="c1", question="Press equals?", allow="Press")]
+    await overlay.send("answer", task="t1", id="c1", allow=True)
+    await overlay.until("done")
+    # Asked once: the same step without the mark runs as before, with no question.
+    assert answers == [None, None] and len(overlay.of("confirm")) == 1
+
+
+async def test_a_step_marked_risky_is_not_run_when_the_user_says_no():
+    answers = []
+
+    async def run(on_event, authorize):
+        answers.append(await authorize(*PLAN_STEP, risky=True))
+        return "done"
+
+    overlay = Overlay(Scripted(run))
+    await overlay.start()
+    await overlay.until("confirm")
+    await overlay.send("answer", task="t1", id="c1", allow=False)
+    await overlay.until("done")
+    assert answers[0] is not None and "Skip" in answers[0]
+
+
+async def test_a_step_marked_risky_runs_unasked_when_confirmations_are_off():
+    answers = []
+
+    async def run(on_event, authorize):
+        answers.append(await authorize(*PLAN_STEP, risky=True))
+        return "done"
+
+    overlay = Overlay(Scripted(run), confirm=False)
+    await overlay.start()
+    await overlay.until("done")
+    assert answers == [None] and not overlay.of("confirm")
+
+
+async def test_using_the_mouse_while_a_question_is_open_does_not_pause():
+    hands = Hands()
+    overlay = Overlay(FakeAgent([SEND]), hands_off=hands, watch_every=0.001)
+    await overlay.start()
+    await overlay.until("confirm")
+    hands.active = True
+    await overlay.quiet()
+    assert overlay.of("paused") == []
+    await overlay.session.close()
+
+
+class Steerable(FakeAgent):
+    """A FakeAgent that takes new instructions while it runs, as the jiuwen agent does."""
+
+    def __init__(self, script, step_delay=0.0, takes=True):
+        super().__init__(script, step_delay=step_delay)
+        self.instructions = []
+        self.runs = 0
+        self._takes = takes
+
+    async def run(self, query, conversation_id, on_event, authorize):
+        self.runs += 1
+        return await super().run(query, conversation_id, on_event, authorize)
+
+    def steer(self, text):
+        if self._takes:
+            self.instructions.append(text)
+        return self._takes
+
+
+async def test_a_follow_up_while_the_task_runs_goes_to_an_agent_that_takes_it():
+    agent = Steerable([READ, CLICK], step_delay=0.02)
+    overlay = Overlay(agent)
+    await overlay.start()
+    await overlay.until("step")
+    await overlay.send("follow_up", task="t1", text="Use the PDF format")
+    await overlay.until("done")
+    assert agent.instructions == ["Use the PDF format"] and agent.runs == 1
+    assert not overlay.of("stopped")
+    assert [e.fields["n"] for e in overlay.of("step")] == [1, 2]  # the same run: its steps go on
+
+
+async def test_a_follow_up_while_paused_is_taken_and_the_run_stays_paused():
+    agent = Steerable([READ, CLICK], step_delay=0.02)
+    overlay = Overlay(agent)
+    await overlay.start()
+    await overlay.until("step")
+    await overlay.send("pause", task="t1")
+    await overlay.send("follow_up", task="t1", text="Use the PDF format")
+    await overlay.quiet()
+    assert agent.instructions == ["Use the PDF format"] and len(overlay.of("step")) == 1
+    await overlay.send("resume", task="t1")
+    await overlay.until("done")
+
+
+async def test_a_follow_up_an_agent_does_not_take_starts_over_as_before():
+    agent = Steerable([READ], step_delay=SLOW, takes=False)
+    overlay = Overlay(agent)
+    await overlay.start()
+    await overlay.until("step")
+    await overlay.send("follow_up", task="t1", text="Use the PDF format")
+    await overlay.until("stopped")
+    await overlay.until("step", 2)
+    assert agent.runs == 2 and agent.instructions == []
+    await overlay.session.close()
+
+
+async def test_a_follow_up_once_the_task_is_done_is_a_new_run():
+    agent = Steerable([READ])
+    overlay = Overlay(agent)
+    await overlay.start()
+    await overlay.until("done")
+    await overlay.send("follow_up", task="t1", text="Now email it")
+    await overlay.until("done", 2)
+    assert agent.instructions == [] and agent.runs == 2
+
+
+async def test_a_follow_up_in_private_mode_keeps_the_rule_for_the_app():
+    agent = Steerable([READ], step_delay=0.05)
+    overlay = Overlay(agent, scope=OneApp("TextEdit"))
+    await overlay.start()
+    await overlay.until("step")
+    await overlay.send("follow_up", task="t1", text="Use bold")
+    assert len(agent.instructions) == 1 and "TextEdit" in agent.instructions[0]
+    assert agent.instructions[0].endswith("Use bold")
+    await overlay.session.close()
+
+
+async def test_a_question_given_up_by_the_agent_leaves_the_bar_and_a_late_answer_does_nothing():
+    """A run_plan that gave up waiting withdraws its question: the bar goes back to thinking."""
+    clicked = []
+
+    async def gives_up(on_event, authorize):
+        try:
+            await asyncio.wait_for(authorize("Send the reply", "app.element(5).click()"), 0.05)
+        except TimeoutError:
+            clicked.append("gave up")
+        await asyncio.sleep(SLOW)
+
+    overlay = Overlay(Scripted(gives_up))
+    await overlay.start()
+    await overlay.until("confirm")
+    question = overlay.of("confirm")[0].fields["id"]
+    await overlay.until("thinking", 2)
+    assert clicked == ["gave up"] and overlay.events[-1] == event("thinking")
+    await overlay.send("answer", task="t1", id=question, allow=True)
+    assert overlay.events[-1] == event("thinking")
+    await overlay.session.close()
+
+
+# Review 4 of the fast path, item 1: the bridge lists the apps on its own before a task's first call
+# (restart.py). Through Authorizer.__call__ that ended the step the user had just said yes to, so its
+# global input was "not recognised"; Authorizer.may_look changes none of that accounting.
+
+def lists_the_apps_inside_the_step(foreground, look):
+    async def run(on_event, authorize):
+        assert await authorize(*TAKE_OVER) is None
+        await look(authorize)
+        on_event("tool_call", {"name": "computer_use", "arguments": {"code": TAKE_OVER[1], "title": TAKE_OVER[0]}})
+        foreground.now = OTHER_APP
+        on_event("tool_result", {"name": "computer_use", "result": GLOBAL_RECEIPT})
+        return "Made 1"
+
+    return run
+
+
+@pytest.mark.parametrize(("look", "recognised"), [
+    (lambda authorize: authorize.may_look("print(computer.list_apps())"), True),
+    (lambda authorize: authorize("List the apps", "print(computer.list_apps())"), False),  # the bug, as it was
+])
+async def test_the_bridge_s_own_listing_of_the_apps_leaves_the_step_the_user_agreed_to(caplog, look, recognised):
+    foreground = FakeForeground()
+    overlay = Overlay(Scripted(lists_the_apps_inside_the_step(foreground, look)), foreground=foreground)
+    with caplog.at_level("WARNING", logger="openskydive_bridge.authorizer"):
+        await overlay.start()
+        await overlay.until("confirm")
+        await overlay.send("answer", task="t1", id="c1", allow=True)
+        await overlay.until("done")
+    assert ("not recognised" not in caplog.text) is recognised
+
+
+async def test_private_mode_lets_the_bridge_list_no_apps():
+    seen = []
+
+    async def run(on_event, authorize):
+        seen.append(await authorize.may_look("print(computer.list_apps())"))
+        seen.append(await authorize.may_look('computer.app("Mail").read()'))
+        return "done"
+
+    overlay = Overlay(Scripted(run), scope=MAIL)
+    await overlay.start()
+    await overlay.until("done")
+    assert seen[0] is not None and "Private mode" in seen[0] and seen[1] is None
+
+
+class Desk:
+    """The desktop's clock and last input, as the test sets them (hands_off reads them)."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.last_input = 0.0
+
+    def clock(self):
+        return self.now
+
+    def idle(self):
+        return self.now - self.last_input
+
+
+async def test_a_key_pressed_a_second_after_the_start_while_the_model_thinks_pauses_the_run():
+    """(desktop 12-16 22:23, calc_keypause, a warm run) The real HandsOff, Authorizer and arbiter: a key
+    pressed while the model is thinking, a second after the start, pauses the run before its next click."""
+    from openskydive_bridge.hands_off import HandsOff
+
+    desk = Desk()
+    overlay = Overlay(FakeAgent([READ, CLICK], step_delay=0.2), confirm=False,
+                      hands_off=HandsOff(desk.idle, desk.clock))
+    await overlay.start()
+    await overlay.until("step")
+    desk.now += 1.0  # a second after the start, the agent thinking about its next step
+    desk.last_input = desk.now
+    await overlay.until("paused")
+    assert overlay.of("paused")[0] == event("paused", reason="Paused: you used the mouse or keyboard", resumable=True)
+    assert len(overlay.of("step")) == 1, "the click did not run"
+
+
+async def test_the_pointer_moving_off_allow_after_the_answer_pauses_nothing():
+    """(review 6, A) The real HandsOff, Authorizer and arbiter: the user answers Allow, the step runs, and the
+    pointer keeps moving off the button for 1.5 s while the model thinks: that input follows on from the
+    answer, so the next click runs unpaused. (With the whole grace cut to 0.5 s, it paused.)"""
+    import asyncio
+
+    from openskydive_bridge.hands_off import HandsOff
+
+    desk = Desk()
+    tail_done = asyncio.Event()
+    answers = []
+
+    async def run(on_event, authorize):
+        answers.append(await authorize(*SEND))
+        on_event("tool_call", {"name": "computer_use", "arguments": {"code": SEND[1], "title": SEND[0]}})
+        on_event("tool_result", {"name": "computer_use", "result": {}})
+        await tail_done.wait()  # the model thinking about its next step
+        answers.append(await authorize(*CLICK))
+        return "done"
+
+    overlay = Overlay(Scripted(run), hands_off=HandsOff(desk.idle, desk.clock))
+    await overlay.start()
+    await overlay.until("confirm")
+    await overlay.send("answer", task="t1", id="c1", allow=True)
+    while not answers:
+        await asyncio.sleep(0.001)
+    for _ in range(15):  # a move every 0.1 s, looked at every few ms
+        desk.now += 0.1
+        desk.last_input = desk.now
+        await asyncio.sleep(0.02)
+    tail_done.set()
+    await overlay.until("done")
+    assert overlay.of("paused") == [], "the pointer leaving Allow paused the run"
+    assert answers == [None, None]

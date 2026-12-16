@@ -1,0 +1,282 @@
+"""An agent assembled here on openJiuwen's DeepAgent, chosen with OPENSKYDIVE_AGENT=jiuwen.
+
+The default agent (``real_agent.RealAgent``) is computer-use's ``ComputerUseAgent``. That agent
+always installs ``ComputerUseRail``, whose ``before_model_call`` rewrites earlier tool replies
+before every model call (older screenshots dropped, repeated trees and long text cut). A rewrite
+in the middle of a task changes what an Anthropic thinking block was signed over and moves the
+start of the cached prefix, and callers can add rails but not remove that one.
+
+So this agent assembles the same parts itself: computer-use's toolkit (its ``computer_use`` tool,
+one MCP connection to the driver, its system prompt), the model and the authorize rail of the
+default agent, and tools and rails of our own: ``run_plan`` carries out several steps of one app
+in one call, each asked about like a ``computer_use`` call, run through the same connection and
+checked on the app's tree (``plan_runner``). A new instruction while the task runs (``steer``)
+goes to openJiuwen's steering queue and is read at the next model call, in the same run
+(``steering``); a plan stops at its next step for it. Within a turn the conversation is only appended to; earlier
+replies are compacted at most once per turn, before its first model call, when nothing signed in
+that turn can be affected.
+
+Nothing here can run without the computer-use library, so it is kept to wiring; the decisions
+are in rails that are tested with stand-ins.
+"""
+
+import asyncio
+import logging
+from typing import Any
+
+from .model_config import from_env
+from .openjiuwen_shapes import AgentFailed
+from .plan_runner import HELD, Held, PlanState, Reply
+from .plan_steps import PROMPT_SECTION
+from .real_agent import NOT_INSTALLED, RealAgent, _authorize_rail, send_openjiuwen_logs_to_root
+from .run_log import RunLog, folder
+from .steering import Steering
+
+AGENT_VARIABLE = "OPENSKYDIVE_AGENT"
+CHOICE = "jiuwen"
+NAME = "openskydive_agent"
+DESCRIPTION = "Operates desktop applications for the user through their user interfaces."
+# How long a stop waits for the framework to wind its loop down before the cancellation alone ends it.
+ABORT_WAIT = 0.5
+# What a computer_use call of a reply gets in place of running once the user gave a new instruction.
+STEERED_NOTE = "Not run: the user gave a new instruction, which comes next. Read it before acting again."
+# How long one driver call of a plan may take; the bridge's question before it is not counted.
+DRIVER_TIMEOUT = 120.0
+
+_LOG = logging.getLogger(__name__)
+
+
+DEFAULT_CHOICES = ("", "default")
+
+
+def chosen(env) -> bool:
+    """Whether the bridge's settings choose this agent instead of the default one.
+
+    Any other value is refused, not taken for the default: a misspelt choice would otherwise run the
+    agent the user did not pick without a word (PR #6 coverage review).
+    """
+    value = (env.get(AGENT_VARIABLE) or "").strip().lower()
+    if value == CHOICE:
+        return True
+    if value in DEFAULT_CHOICES:
+        return False
+    raise ValueError(f"{AGENT_VARIABLE}={value!r} is not an agent: set it to {CHOICE!r}, or to 'default' or "
+                     "nothing for the default agent")
+
+
+class JiuwenAgent(RealAgent):
+    """The default agent's port, model, configuration and authorize rail, around a loop assembled here."""
+
+    def __init__(self, env):
+        super().__init__(env)
+        self._plans = PlanState()
+        self._log_folder = folder(env)
+        self._run_log = RunLog.off()
+        self._steering = Steering()
+
+    def steer(self, text: str) -> bool:
+        """A new instruction for the run going on: read at its next model call. False when none is going."""
+        taken = self._steering.push(text)
+        if taken:
+            self._run_log.mark("steered", text_len=len(text))
+        return taken
+
+    def steered(self) -> bool:
+        return self._steering.pending()
+
+    def holds(self) -> int:
+        return getattr(self._authorize, "holds", 0)
+
+    async def run(self, query: str, conversation_id: str, on_event, authorize) -> str:
+        """As the default agent's run, with the run's timings written to the run log."""
+        log = self._run_log = RunLog.start(self._log_folder)
+        log.mark("task_received", query_len=len(query))
+        result = "failed"
+        try:
+            if self._agent is None:
+                started = log.now()
+                self._build()
+                log.mark("agent_built", ms=log.ms_since(started))
+            self._steering.started()
+            answer = await super().run(query, conversation_id, on_event, authorize)
+            # Instructions that came after the last model call: the next turn of the same run.
+            while left := self._steering.take():
+                answer = await super().run("\n\n".join(left), conversation_id, on_event, authorize)
+            result = "answered"
+            return answer
+        except asyncio.CancelledError:
+            result = "stopped"
+            raise
+        except Exception as error:
+            result = type(error).__name__
+            raise
+        finally:
+            self._steering.ended()
+            log.mark("run_ended", result=result)
+            self._run_log = RunLog.off()
+
+    def _record_plan(self, outcome) -> None:
+        self._run_log.mark("plan", before=outcome.before, steps=outcome.records, complete=outcome.complete,
+                           finished=outcome.finished, refused=outcome.refused, cut=outcome.cut)
+
+    def _build(self):
+        settings = from_env(self._env)
+        try:
+            send_openjiuwen_logs_to_root()
+            from computer_use_agent.toolkit import ComputerUseToolkit
+            from openjiuwen.core.context_engine.schema.config import ContextEngineConfig
+            from openjiuwen.core.single_agent import AgentCard
+            from openjiuwen.harness import DeepAgent
+            from openjiuwen.harness.factory import apply_deep_agent_parts, resolve_deep_agent_parts
+        except ModuleNotFoundError as error:
+            raise AgentFailed(NOT_INSTALLED) from error
+        model = self._model(settings)
+        config = self._config()
+        toolkit = ComputerUseToolkit(config, on_event=lambda kind, data: self._on_event(kind, data))
+        plain_call = toolkit.call  # run_plan's steps: its own reads already handle an app that restarted
+        self._refresh_apps(toolkit, lambda event, **fields: self._run_log.mark(event, **fields))
+        card = AgentCard(name=NAME, description=DESCRIPTION)
+        deep = DeepAgent(card)
+        from .jiuwen_tools import RunPlanTool
+
+        desktop = ToolkitDesktop(toolkit, self._gated, self.holds, self.steered, call=plain_call, saw=self._saw)
+        options = {
+            "card": card,
+            "tools": [*toolkit.tools, RunPlanTool(lambda: desktop, self._plans, self._record_plan, lambda: self)],
+            "system_prompt": toolkit.system_prompt + PROMPT_SECTION,
+            "rails": self._rails(toolkit),
+            "max_iterations": config.max_iterations,
+            "context_engine_config": ContextEngineConfig(context_window_tokens=config.context_window),
+            # openJiuwen adds its own prompt sections in Chinese unless told otherwise.
+            "language": "en",
+            "prompt_mode": "minimal",
+            "enable_sys_operation": False,
+            "auto_create_workspace": False,
+            "enable_read_image_multimodal": True,
+            # One driver session: the tools of a reply run one after another, in order.
+            "parallel_tool_calls": False,
+            "enable_tool_resilience_rail": False,
+            "enable_model_anomaly_detection_rail": False,
+        }
+        apply_deep_agent_parts(deep, resolve_deep_agent_parts(model, **options))
+        self._agent = Assembled(deep, toolkit, lambda: self._run_log)
+        return self._agent
+
+    def _rails(self, toolkit) -> list:
+        from .jiuwen_rails import HintRail, SteeringRail, TimingRail
+        from .jiuwen_tools import PlanRail
+        from .real_agent import _list_apps_rail
+
+        return [SteeringRail(self._steering), PlanRail(self._plans), _list_apps_rail(lambda: self._refresher),
+                _authorize_rail(self._gated), HintRail(toolkit),
+                TimingRail(lambda: self._run_log)]
+
+    def _saw(self, text: str) -> None:
+        """run_plan's own read: the Authorizer keeps its tree's labels, as it does a call's (gate.risky_element)."""
+        saw = getattr(self._authorize, "saw", None)
+        if saw is not None:
+            saw(text)
+
+    async def _gated(self, title: str, code: str, *, risky: bool = False) -> str | None:
+        """The bridge's answer for one call; a call after a plan that ended the reply or the task is not asked about.
+
+        ``risky`` (a run_plan step marked or found risky) is passed on only when set, so the
+        bridge's Authorizer asks about it; a computer_use call is judged by the gate as before.
+        """
+        blocked = self._plans.blocked()
+        if blocked is not None:
+            return blocked
+        if self.steered():
+            return STEERED_NOTE
+        if risky:
+            note = await self._authorize(title, code, risky=True)
+        else:
+            note = await self._authorize(title, code)
+        # An instruction that came while the call was asked about is read before the call runs.
+        return STEERED_NOTE if note is None and self.steered() else note
+
+
+class ToolkitDesktop:
+    """``run_plan``'s way to the desktop: the bridge's yes first, then the toolkit's one driver connection.
+
+    A step runs as a ``computer_use`` call of the toolkit, which reports it to the bridge as one:
+    the overlay shows it, and its input counts as the agent's own. A read for a check goes to the
+    connection directly, so the overlay does not show it as a step.
+    """
+
+    def __init__(self, toolkit: Any, authorize, holds=lambda: 0, steered=lambda: False, call=None, saw=None):
+        self._toolkit = toolkit
+        self._call = call or toolkit.call
+        self._authorize = authorize
+        self._holds = holds  # the run's pauses so far
+        self._steered = steered  # a new instruction the model has not read yet
+        self._saw = saw or (lambda text: None)  # the labels in what a read shows, for the bridge's gate
+
+    async def act(self, title: str, code: str, *, risky: bool = False) -> Reply | str | Held:
+        holds = self._holds()
+        note = await self._authorize(title, code, risky=risky)
+        if self._steered():
+            return HELD  # a new instruction came while asked about: the plan stops at this boundary
+        if note is not None:
+            return note
+        if self._holds() != holds:
+            return HELD  # paused while asked about: the plan looks again before it runs the step
+        output = await asyncio.wait_for(self._call("computer_use", {"title": title, "code": code}),
+                                        DRIVER_TIMEOUT)
+        data = output.data if isinstance(output.data, dict) else {}
+        return Reply(bool(output.success), str(data.get("content") or output.error or ""))
+
+    async def read(self, code: str) -> Reply | str:
+        title = "Check the app"
+        note = await self._authorize(title, code)
+        if note is not None:
+            return note
+        result = await asyncio.wait_for(self._toolkit.connection.call("computer_use", {"title": title, "code": code}),
+                                        DRIVER_TIMEOUT)
+        text = "\n".join(block.text for block in result.content if getattr(block, "type", "") == "text")
+        if not result.isError:
+            self._saw(text)
+        return Reply(not result.isError, text)
+
+
+class Assembled:
+    """The DeepAgent and the toolkit it uses, invoked and closed as ``ComputerUseAgent`` is."""
+
+    def __init__(self, deep: Any, toolkit: Any, log=RunLog.off):
+        self.deep = deep
+        self.toolkit = toolkit
+        self._log = log
+
+    async def invoke(self, inputs: dict) -> Any:
+        await self._connect()
+        # As ComputerUseAgent.invoke: the driver session belongs to this turn while it runs.
+        try:
+            async with self.toolkit.connection.activity_turn() as turn:
+                return await turn.run(self.deep.invoke(inputs))
+        except asyncio.CancelledError:
+            await self._abort()
+            raise
+
+    async def _connect(self) -> None:
+        """Start the driver connection now, to time it; it starts on the first call otherwise.
+
+        A failure is left to that first call, which reports it to the model as before.
+        """
+        log = self._log()
+        started = log.now()
+        try:
+            await self.toolkit.connection.start()
+        except Exception as error:  # noqa: BLE001 - the first tool call meets it again and reports it
+            log.mark("driver_connect_failed", ms=log.ms_since(started), error=type(error).__name__)
+        else:
+            log.mark("driver_connected", ms=log.ms_since(started))
+
+    async def _abort(self) -> None:
+        """A stop: tell the framework's loop to end too, not only the task that awaited it."""
+        try:
+            await asyncio.wait_for(asyncio.shield(self.deep.abort()), ABORT_WAIT)
+        except Exception as error:  # noqa: BLE001 - the cancellation already ends the run
+            _LOG.info("DeepAgent.abort did not finish: %s", type(error).__name__)
+
+    async def close(self) -> None:
+        await self.toolkit.close()

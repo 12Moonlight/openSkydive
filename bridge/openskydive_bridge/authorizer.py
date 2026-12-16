@@ -7,6 +7,7 @@ import logging
 import time
 from typing import Any, Callable, Mapping
 
+from .arbiter import Arbiter, user_input
 from .confirmation import TAKE_OVER_ALLOW, Confirmations, allow_label, question_for, take_over_question
 from .foreground import Foreground
 from .gate import (
@@ -24,6 +25,7 @@ from .gate import (
     takes_over_input,
     used_global_input,
 )
+from .element_labels import ElementLabels
 from .hands_off import HandsOff
 from .run import Run
 
@@ -67,7 +69,7 @@ class Authorizer:
         run: Run,
         gate: Gate,
         confirmations: Confirmations,
-        unpaused: asyncio.Event,
+        arbiter: Arbiter,
         *,
         on_refused: Callable[[str, str], None],
         on_allowed: Callable[[str, str], None] = lambda title, code: None,
@@ -77,7 +79,7 @@ class Authorizer:
         self._run = run
         self._gate = gate
         self._confirmations = confirmations
-        self._unpaused = unpaused
+        self._arbiter = arbiter
         self._on_refused = on_refused
         self._on_allowed = on_allowed
         self._hands_off = hands_off
@@ -88,16 +90,21 @@ class Authorizer:
         self._keys_go_to: int | None = None  # in front when that click or drag ended (macOS)
         self._step: str | None = None  # the code of the step that took over and is running
         self._missed = False  # a step used global input that the gate did not see
+        self._labels = ElementLabels()  # what the trees this run read show on each element
         self._drags: set[str] = set()  # names of drags begun through computer in a step that took over
         self._may_still_send = False  # a step that took over was cancelled: its input may still be going
         self._give_back_after_step = False  # paused with Pause while a step that took over ran
 
-    async def __call__(self, title: str, code: str) -> str | None:
-        """Why this call may not run, told to the model, or None once it may."""
-        await self._unpaused.wait()
+    async def __call__(self, title: str, code: str, *, risky: bool = False) -> str | None:
+        """Why this call may not run, told to the model, or None once it may.
+
+        ``risky`` is the caller's own word that the step is hard to take back (run_plan marks such
+        steps); the gate then asks as it does for a risky title.
+        """
+        await self._arbiter.admit()
         continuing = continues_drag(code, self._drags)  # the same drag, asked about when it began
         taking_over = takes_over_input(code) or (self._missed and is_input(code) and not continuing)
-        decision = self._gate.check(title, code, taking_over)
+        decision = self._gate.check(title, code, taking_over, risky=risky, label=self._labels.of(code))
         match decision:
             case OutOfScope(note=note):
                 return note
@@ -113,7 +120,7 @@ class Authorizer:
         asked = decision is Decision.CONFIRM
         if asked and not await self._ask(title, taking_over, keys and not aimed_here):
             return NOT_RUN[self._gate.mode]
-        await self._unpaused.wait()
+        await self._arbiter.admit()
         if is_input(code):
             await self._hands_off_first()
         if keys and not aimed_here and not await self._in_front(self._keys_go_to, settle=asked):
@@ -130,9 +137,33 @@ class Authorizer:
         self._on_allowed(title, code)
         return None
 
+    def saw(self, result) -> None:
+        """A read the bridge made for run_plan, which no tool_result reports: its tree's labels count too."""
+        self._labels.saw(result)
+
+    async def may_look(self, code: str) -> str | None:
+        """Whether a look the bridge makes on its own, not the model's call, may run; None once it may.
+
+        Only the run's arbiter (it waits while the run is paused) and the gate's scope (Private mode
+        refuses what reaches past the shared app). Unlike ``__call__`` it changes nothing this keeps
+        about the steps: a look between a step's yes and its end must not end that step's accounting.
+        """
+        await self._arbiter.admit()
+        decision = self._gate.check("", code)
+        if isinstance(decision, OutOfScope):
+            return decision.note
+        return None if decision is Decision.ALLOW else NOT_RUN[self._gate.mode]
+
+    @property
+    def holds(self) -> int:
+        """How many times this run has been held so far (paused, or stopped): work can tell it was."""
+        return self._arbiter.epoch
+
     def step_ended(self, kind: str, data: Mapping[str, Any]) -> None:
         """A step is over: read where it left the front app, and note global input nobody asked about."""
         code, self._step = self._step, None
+        if kind == "tool_result":
+            self._labels.saw(data.get("result"))
         if kind == "tool_cancelled" and code is not None:
             self._may_still_send = True
             return
@@ -262,9 +293,8 @@ class Authorizer:
         """If you are using the mouse or keyboard, wait for Resume before the agent takes them."""
         if self._hands_off is None or not self._hands_off.user_active():
             return
-        self._unpaused.clear()
-        self._run.say("paused", reason=YOU_MOVED, resumable=True)
-        await self._unpaused.wait()
+        self._arbiter.signal(user_input(YOU_MOVED))
+        await self._arbiter.admit()
 
     async def _ask(self, title: str, taking_over: bool, keys: bool) -> bool:
         request_id, answer = self._confirmations.open()
@@ -274,4 +304,11 @@ class Authorizer:
         else:
             question, allow = question_for(title), allow_label(title)
         self._run.say("confirm", id=request_id, question=question, allow=allow)
-        return await answer
+        try:
+            return await answer
+        except asyncio.CancelledError:
+            # Given up by whoever asked (a plan out of time) or by a stop. The answer is no longer
+            # awaited; while the run goes on, the bar leaves the question for "thinking".
+            if not self._run.ended:
+                self._run.say("thinking")
+            raise
