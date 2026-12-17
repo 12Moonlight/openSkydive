@@ -17,7 +17,12 @@ need() {
   echo "Building openSkydive needs $1. $2" >&2
   exit 1
 }
-[ "$(uname)" = "Darwin" ] || need "a Mac" "A Windows installer comes later."
+case "$(uname)" in
+  Darwin) ;;
+  Linux) need "a Mac" "On Linux, build with scripts/build-linux.sh instead." ;;
+  MINGW*|MSYS*|CYGWIN*) need "a Mac" "On Windows, build with scripts\\build-exe.ps1 in PowerShell instead." ;;
+  *) need "a Mac" "This script builds the macOS installer only." ;;
+esac
 command -v cargo >/dev/null || need "Rust" "Install it from https://rustup.rs"
 command -v npm >/dev/null || need "Node.js" "Install it from https://nodejs.org"
 xcrun --find swift >/dev/null 2>&1 || need "the Command Line Tools" "Install them with: xcode-select --install"
