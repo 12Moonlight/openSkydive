@@ -620,6 +620,36 @@ async def test_the_steps_ready_hook_runs_after_a_yes_just_before_the_step_and_ne
         assert log == ["asked", "ready"]
 
 
+async def test_watch_and_clicks_question_through_the_agent_is_asked_even_with_confirmations_off():
+    from openskydive_bridge.arbiter import Arbiter
+    from openskydive_bridge.authorizer import Authorizer
+    from openskydive_bridge.confirmation import Confirmations
+    from openskydive_bridge.gate import Gate
+    from openskydive_bridge.run import Run
+    from openskydive_bridge.scope import EveryApp
+    from openskydive_bridge.watch_click import click_code
+
+    confirmations, asked = Confirmations(), []
+
+    def emit(event):
+        if event.type == "confirm":
+            asked.append(event.fields["question"])
+            confirmations.answer(event.fields["id"], False)
+
+    run = Run("t1", emit)
+    arbiter = Arbiter(lambda: confirmations.waiting)
+    arbiter.begin(run.say)
+    agent = JiuwenAgent({})
+    agent._authorize = Authorizer(run, Gate("act", EveryApp(), confirm=False), confirmations, arbiter,
+                                  on_refused=lambda title, code: None)
+    code = click_code("Game", 50, 40)
+    note = await agent._gated("Click the lit cell in Game at (50, 40), up to 3 times within 30 s", code,
+                              always_ask=True)
+    assert len(asked) == 1 and note is not None  # asked, and the "no" stands
+    assert await agent._gated("Look at the app", 'computer.app("Game").read(view="image")') is None
+    assert len(asked) == 1  # a read with confirmations off is not asked about
+
+
 async def test_a_computer_use_call_after_a_new_instruction_is_not_run_or_asked_about():
     agent = JiuwenAgent({})
     asked = []
@@ -670,3 +700,45 @@ async def test_an_instruction_while_the_run_starts_is_read_first_and_refuses_not
     assert answer == "Done."
     assert any("Use 9 instead" in str(m.get("content")) for m in _messages(model.requests[0]))
     assert [name for name, _ in connection.calls if name == "computer_use"]  # the read ran
+
+
+# --- what the agent reads off the run's authorize ------------------------------------------------------------------
+
+
+def test_every_part_the_agent_reads_off_the_authorize_is_the_authorizers_own():
+    from openskydive_bridge.authorizer import Authorizer
+    from openskydive_bridge.jiuwen_agent import AUTHORIZER_PARTS
+
+    missing = [name for name in AUTHORIZER_PARTS if not hasattr(Authorizer, name)]
+    assert missing == []  # a renamed one would otherwise be a stand-in's fallback, a no-op, in every real run
+
+
+async def test_watch_and_clicks_hooks_reach_the_runs_authorizer_and_only_a_stand_in_gets_the_fallbacks():
+    from openskydive_bridge.authorizer import REPEAT_ENDED
+    from openskydive_bridge.hands import NO_OVERLAY
+    from openskydive_bridge.watch_click import click_code
+
+    from .test_always_ask import agreement, authorizer_for
+
+    authorizer, arbiter, _ = authorizer_for()
+    agent = JiuwenAgent({})
+    agent._authorize = authorizer  # noqa: SLF001 - the run's own, as run() sets it
+    hooks = agent._agreement_hooks()  # noqa: SLF001
+    token = agreement()
+    click = click_code("Wizard", 200, 220, 0)
+    assert await authorizer("Click Next repeatedly", click, always_ask=True, repeat=token) is None
+    assert await authorizer("Click Next", click, repeat=token) is None
+    hooks["revoke"](token)
+    assert await authorizer("Click Next", click, repeat=token) == REPEAT_ENDED
+    await asyncio.sleep(0)  # the question closes
+    before = arbiter.epoch
+    hooks["user_moved"]()
+    assert arbiter.paused and arbiter.epoch == before + 1
+    for name in ("hands_busy", "hands_free"):
+        assert agent._part(name, None) == getattr(authorizer, name)  # noqa: SLF001
+
+    agent._authorize = _allow  # noqa: SLF001 - a stand-in function: the fallbacks, which do nothing
+    hooks["revoke"](token)
+    hooks["user_moved"]()
+    hooks["hands_free"](token)
+    assert await hooks["hands_busy"](token, 5.0) == NO_OVERLAY and agent.holds() == 0

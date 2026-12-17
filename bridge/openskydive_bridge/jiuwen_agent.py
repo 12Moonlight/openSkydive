@@ -65,6 +65,13 @@ def chosen(env) -> bool:
                      "nothing for the default agent")
 
 
+# What this agent reads off the run's authorize besides calling it. The bridge's Authorizer has every one, read
+# directly from it; test_jiuwen_agent checks that it does, so a renamed part fails a test rather than turning into
+# a fallback here. Only an authorize that is not the Authorizer may lack them, and then gets the fallback given
+# with the part: between runs it is real_agent's ``_refuse``, and tests use stand-in functions that carry some.
+AUTHORIZER_PARTS = ("revoke", "revoke_all", "user_moved", "hands_busy", "hands_free", "holds", "saw", "may_look")
+
+
 class JiuwenAgent(RealAgent):
     """The default agent's port, model, configuration and authorize rail, around a loop assembled here."""
 
@@ -80,13 +87,37 @@ class JiuwenAgent(RealAgent):
         taken = self._steering.push(text)
         if taken:
             self._run_log.mark("steered", text_len=len(text))
+            revoke = self._part("revoke_all", None)
+            if revoke is not None:  # repeated clicking agreed to before ends now, not at the loop's next check
+                revoke()
         return taken
 
     def steered(self) -> bool:
         return self._steering.pending()
 
     def holds(self) -> int:
-        return getattr(self._authorize, "holds", 0)
+        return self._part("holds", 0)
+
+    def _part(self, name: str, fallback: Any) -> Any:
+        """One of ``AUTHORIZER_PARTS``: the Authorizer's own, or ``fallback`` for an authorize without it."""
+        if name not in AUTHORIZER_PARTS:
+            raise ValueError(f"{name!r} is not one of AUTHORIZER_PARTS")
+        from .authorizer import Authorizer
+
+        if isinstance(self._authorize, Authorizer):
+            return getattr(self._authorize, name)  # never the fallback: a part it lacks fails here
+        return getattr(self._authorize, name, fallback)
+
+    def _agreement_hooks(self) -> dict:
+        """watch_and_click's ways to the run's Authorizer, each read when it is called (the run's own)."""
+        from .hands import no_overlay
+
+        return {
+            "revoke": lambda agreement: self._part("revoke", lambda _: None)(agreement),
+            "user_moved": lambda: self._part("user_moved", lambda: None)(),
+            "hands_busy": lambda agreement, seconds: self._part("hands_busy", no_overlay)(agreement, seconds),
+            "hands_free": lambda agreement: self._part("hands_free", lambda _: None)(agreement),
+        }
 
     async def run(self, query: str, conversation_id: str, on_event, authorize) -> str:
         """As the default agent's run, with the run's timings written to the run log."""
@@ -150,7 +181,14 @@ class JiuwenAgent(RealAgent):
         # so asked through may_look, which leaves the step's accounting alone (review 4, N4).
         frames = DeliveredFrames(call, self._looked)
         # The local model's tools, only where this machine can run it; otherwise nothing is added.
-        local, local_prompt = local_tools(self._env, call, self._gated, self._record_local)
+        # A watch_and_click click goes through the toolkit, as a run_plan step does: it reports the call, so
+        # the bridge takes its input as the agent's own and does not pause the run for it.
+        step = lambda name, arguments: toolkit.call(name, arguments)  # noqa: E731
+        from .foreground import front_reader
+
+        local, local_prompt = local_tools(
+            self._env, call, self._gated, self._record_local, step=step, holds=self.holds, front=front_reader(),
+            **self._agreement_hooks())
         options = {
             "card": card,
             "tools": [*toolkit.tools,
@@ -186,25 +224,29 @@ class JiuwenAgent(RealAgent):
 
     def _saw(self, text: str) -> None:
         """run_plan's own read: the Authorizer keeps its tree's labels, as it does a call's (gate.risky_element)."""
-        saw = getattr(self._authorize, "saw", None)
+        saw = self._part("saw", None)
         if saw is not None:
             saw(text)
 
-    async def _gated(self, title: str, code: str, *, risky: bool = False) -> str | None:
+    async def _gated(self, title: str, code: str, *, risky: bool = False, always_ask: bool = False,
+                     repeat: object | None = None, probe: bool = False) -> str | None:
         """The bridge's answer for one call; a call after a plan that ended the reply or the task is not asked about.
 
-        ``risky`` (a run_plan step marked or found risky) is passed on only when set, so the
-        bridge's Authorizer asks about it; a computer_use call is judged by the gate as before.
+        ``risky`` (a run_plan step marked or found risky), ``always_ask`` and ``repeat``
+        (watch_and_click's one question, asked even with confirmations off, and its later clicks)
+        and ``probe`` (whether the code could run at all, asking nothing) are passed on only when
+        set, to the bridge's Authorizer; a computer_use call is judged by the gate as before.
         """
         blocked = self._plans.blocked()
         if blocked is not None:
             return blocked
         if self.steered():
             return STEERED_NOTE
-        if risky:
-            note = await self._authorize(title, code, risky=True)
-        else:
-            note = await self._authorize(title, code)
+        options: dict = {name: True for name, value in
+                         (("risky", risky), ("always_ask", always_ask), ("probe", probe)) if value}
+        if repeat is not None:
+            options["repeat"] = repeat
+        note = await self._authorize(title, code, **options)
         # An instruction that came while the call was asked about is read before the call runs.
         return STEERED_NOTE if note is None and self.steered() else note
 
@@ -222,7 +264,7 @@ class JiuwenAgent(RealAgent):
             return blocked
         if self.steered():
             return STEERED_NOTE
-        may_look = getattr(self._authorize, "may_look", None)
+        may_look = self._part("may_look", None)
         note = await may_look(code) if may_look is not None else await self._authorize(title, code)
         return STEERED_NOTE if note is None and self.steered() else note
 

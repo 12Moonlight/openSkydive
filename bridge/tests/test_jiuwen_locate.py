@@ -16,6 +16,7 @@ from openskydive_bridge.locate import PROMPT_SECTION as LOCATE_SECTION  # noqa: 
 from openskydive_bridge.locate_model import Located, Unavailable  # noqa: E402
 from openskydive_bridge.plan_steps import PROMPT_SECTION as PLAN_SECTION  # noqa: E402
 
+from .desk_fakes import StillDesk  # noqa: E402
 from .jiuwen_stand_ins import Connection, ScriptedModel, text_reply, tool_reply  # noqa: E402
 
 FAST_PATH_TOOLS = ["computer_use", "computer_use_reset", "run_plan"]
@@ -80,10 +81,65 @@ async def test_without_a_local_model_the_tools_and_prompt_are_the_fast_paths(mon
 
 
 async def test_with_a_local_model_locate_is_offered_with_its_prompt(monkeypatch):
+    monkeypatch.setattr(jiuwen_local_tools, "desktop_idle", lambda: None)  # where input cannot be read
     request = await _first_request({"OPENSKYDIVE_LOCATE": ""}, Model(), monkeypatch)
     assert [t["function"]["name"] for t in request["tools"]] == [*FAST_PATH_TOOLS, "locate"]
     system = _system(request)
     assert LOCATE_SECTION.strip() in system and system.index("## locate") > system.index("## run_plan")
+    assert "## watch_and_click" not in system
+
+
+async def test_where_input_can_be_read_watch_and_click_is_offered_too(monkeypatch):
+    from openskydive_bridge.watch_click import PROMPT_SECTION as WATCH_SECTION
+
+    from openskydive_bridge import foreground
+
+    monkeypatch.setattr(jiuwen_local_tools, "desktop_idle", lambda: lambda: 5.0)
+    monkeypatch.setattr(jiuwen_local_tools.sys, "platform", "darwin")
+    monkeypatch.setattr(foreground, "front_reader", lambda: lambda: 5)
+    monkeypatch.setattr(jiuwen_local_tools, "desk_input", lambda system=None: StillDesk())
+    request = await _first_request({"OPENSKYDIVE_LOCATE": ""}, Model(), monkeypatch)
+    assert [t["function"]["name"] for t in request["tools"]] == [*FAST_PATH_TOOLS, "locate", "watch_and_click"]
+    system = _system(request)
+    assert WATCH_SECTION.strip() in system and system.index("## watch_and_click") > system.index("## locate")
+    assert "region" in request["tools"][-1]["function"]["parameters"]["properties"]
+
+
+async def test_where_the_pointer_and_input_by_kind_cannot_be_read_region_is_not_offered(monkeypatch):
+    from openskydive_bridge import foreground
+
+    monkeypatch.setattr(jiuwen_local_tools, "desktop_idle", lambda: lambda: 5.0)
+    monkeypatch.setattr(jiuwen_local_tools.sys, "platform", "darwin")
+    monkeypatch.setattr(foreground, "front_reader", lambda: lambda: 5)
+    monkeypatch.setattr(jiuwen_local_tools, "desk_input", lambda system=None: None)
+    request = await _first_request({"OPENSKYDIVE_LOCATE": ""}, Model(), monkeypatch)
+    tool = request["tools"][-1]["function"]
+    assert tool["name"] == "watch_and_click" and "region" not in tool["parameters"]["properties"]
+
+
+async def test_where_the_app_in_front_cannot_be_read_region_is_not_offered(monkeypatch):
+    """R5: the area mode cannot run without reading the app in front, so neither the schema nor the prompt has it."""
+    from openskydive_bridge import foreground
+    from openskydive_bridge.watch_click import CONTROL_DESCRIPTION, CONTROL_SECTION, REGION_SECTION
+
+    monkeypatch.setattr(jiuwen_local_tools, "desktop_idle", lambda: lambda: 5.0)
+    monkeypatch.setattr(jiuwen_local_tools.sys, "platform", "darwin")
+    monkeypatch.setattr(foreground, "front_reader", lambda: None)  # as where nothing can read the app in front
+    request = await _first_request({"OPENSKYDIVE_LOCATE": ""}, Model(), monkeypatch)
+    tool = request["tools"][-1]["function"]
+    assert tool["name"] == "watch_and_click" and "region" not in tool["parameters"]["properties"]
+    assert tool["description"] == CONTROL_DESCRIPTION and "region" not in tool["description"]
+    system = _system(request)
+    assert CONTROL_SECTION.strip() in system and REGION_SECTION.strip() not in system
+
+
+@pytest.mark.parametrize("platform, env", [("linux", {}), ("darwin", {"OPENSKYDIVE_LOCATE_DEVICE": "cpu"})])
+async def test_without_text_recognition_or_on_the_cpu_watch_and_click_is_not_offered(monkeypatch, platform, env):
+    monkeypatch.setattr(jiuwen_local_tools, "desktop_idle", lambda: lambda: 5.0)
+    monkeypatch.setattr(jiuwen_local_tools.sys, "platform", platform)
+    request = await _first_request({"OPENSKYDIVE_LOCATE": "", **env}, Model(), monkeypatch)
+    assert [t["function"]["name"] for t in request["tools"]] == [*FAST_PATH_TOOLS, "locate"]
+    assert "## watch_and_click" not in _system(request)
 
 
 async def test_a_locate_call_reads_the_window_through_the_bridge_and_answers_a_point(monkeypatch):
@@ -152,3 +208,61 @@ def test_preload_is_off_by_default_and_loads_in_the_background_when_on():
     assert loads == [1] and backend.loaded
     assert locate_model.preload({"OPENSKYDIVE_LOCATE_PRELOAD": "1"}, Model()) is None  # nothing to load
 
+
+class SceneConnection(Connection):
+    """A driver connection that reads a dialog with its text lines and clicks anything."""
+
+    async def call(self, name, inputs):
+        from mcp.types import CallToolResult, TextContent
+
+        from .test_watch_click import NEXT, driver_reply
+
+        self.calls.append((name, dict(inputs)))
+        if 'visual="always"' in inputs["code"]:
+            return driver_reply(NEXT, inputs["code"])
+        return CallToolResult(isError=False, content=[TextContent(type="text", text="Clicked.")])
+
+
+async def test_watch_and_click_clicks_through_the_toolkit_so_the_bridge_sees_its_own_input(monkeypatch):
+    """The session takes the toolkit's tool_call events as the agent's input; a click outside them would pause it."""
+    from .test_watch_click import NEXT
+
+    class AtNext(Model):
+        def locate(self, image, description):
+            return Located(*NEXT.centres["Next"], 0.9)
+
+    backend = AtNext()
+    monkeypatch.setattr(jiuwen_local_tools, "choose", lambda env: backend)
+    monkeypatch.setattr(jiuwen_local_tools, "desktop_idle", lambda: lambda: 100.0)  # no input from the user
+    monkeypatch.setattr(jiuwen_local_tools.sys, "platform", "darwin")
+    from openskydive_bridge import foreground
+
+    monkeypatch.setattr(foreground, "front_reader", lambda: lambda: 5)  # the app in front, as read after a click
+    model = ScriptedModel([
+        tool_reply(("watch_and_click", {"app": "Wizard", "target": "the Next button", "max_clicks": 2})),
+        text_reply("Done."),
+    ])
+    agent = JiuwenAgent({**model.env, "OPENSKYDIVE_LOCATE": ""})
+    agent._build()
+    connection = SceneConnection()
+    agent._agent.toolkit.connection = connection
+    asked, events = [], []
+
+    async def allow(title, code, **options):
+        asked.append((title, code, options))
+
+    try:
+        assert await agent.run("Click Next twice", "c3", lambda kind, data: events.append((kind, data)), allow) == "Done."
+    finally:
+        await agent.close()
+        model.close()
+    x, y = NEXT.centres["Next"]
+    click = f'computer.click(target=computer.app("Wizard").point(({x}, {y}), window=0))'
+    reported = [data["arguments"]["code"] for kind, data in events if kind == "tool_call"]
+    assert reported == [click, click]  # the clicks, and not the picture reads
+    clicks_asked = [o for _, code, o in asked if "computer.click(" in code]
+    assert clicks_asked[0] == {"probe": True}  # Private mode or a dry run would refuse before anything is read
+    token = clicks_asked[1]["repeat"]
+    assert clicks_asked[1] == {"always_ask": True, "repeat": token}
+    assert clicks_asked[2:] == [{"repeat": token}] * 2  # each click through the bridge, with the agreement
+    assert [inputs["code"] for _, inputs in connection.calls].count(click) == 2

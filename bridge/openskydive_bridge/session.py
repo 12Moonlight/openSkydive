@@ -14,6 +14,7 @@ from .driver import NO_TASK, Driver, Driving
 from .foreground import Foreground
 from .gate import Gate
 from .preamble import with_preamble
+from .hands import READY_TIMEOUT as HANDS_TIMEOUT
 from .keys import READY_TIMEOUT
 from .protocol import Command, Event, StepAnswer
 from .scope import Scope
@@ -38,6 +39,14 @@ def _with_recap(command: Command, text: str) -> str:
         return text
     summary = summary.strip() if isinstance(summary, str) and summary.strip() else "no summary"
     return RECAP.format(request=request.strip(), summary=summary) + "\n\n" + text
+
+
+UI_PICTURES = "confirm_picture"  # the overlay shows a question's picture, and allows nothing without it
+
+
+def _shows_pictures(command: Command) -> bool:
+    ui = command.fields.get("ui")
+    return isinstance(ui, list) and UI_PICTURES in ui
 
 
 def _with_notes(command: Command, text: str, scope: Scope) -> str:
@@ -70,6 +79,7 @@ class Session:
         *,
         scope: Scope,
         foreground: Foreground | None = None,
+        hands_timeout: float = HANDS_TIMEOUT,
     ):
         self._agent = agent
         self._scope = scope
@@ -77,6 +87,7 @@ class Session:
         self._confirm = confirm
         self._confirm_all = confirm_all
         self._keys_timeout = keys_timeout
+        self._hands_timeout = hands_timeout
         self._hands_off = hands_off
         self._watch_every = watch_every
         self._screen = screen
@@ -99,6 +110,7 @@ class Session:
             "answer": self._answer,
             "set_mode": self._set_mode,
             "keys_ready": self._keys_ready,
+            "hands_ready": self._hands_ready,
             "drive": self._drive_task,
             "step": self._step,
             "finish": self._finish,
@@ -114,7 +126,7 @@ class Session:
     async def _start(self, command: Command) -> None:
         self._mode = command.mode
         self._conversations[command.task] = uuid4().hex
-        await self._begin(command.task, self._scope.instructions(with_preamble(self._mode, _with_notes(command, command.text, self._scope))), self._agent)
+        await self._begin(command.task, self._scope.instructions(with_preamble(self._mode, _with_notes(command, command.text, self._scope))), self._agent, pictures=_shows_pictures(command))
 
     async def _follow_up(self, command: Command) -> None:
         # The task is still running and its agent takes instructions mid-run: it carries on with this
@@ -129,7 +141,7 @@ class Session:
             # has no memory of it, so the app says what came before.
             self._conversations[command.task] = uuid4().hex
             text = _with_recap(command, text)
-        await self._begin(command.task, self._scope.instructions(with_preamble(self._mode, _with_notes(command, text, self._scope))), self._agent)
+        await self._begin(command.task, self._scope.instructions(with_preamble(self._mode, _with_notes(command, text, self._scope))), self._agent, pictures=_shows_pictures(command))
 
     async def _drive_task(self, command: Command) -> None:
         """Start a task whose steps come from another agent, one step command at a time."""
@@ -182,6 +194,10 @@ class Session:
         if self._running() and self._run.task == command.task:
             self._run.keys.ready()
 
+    async def _hands_ready(self, command: Command) -> None:
+        if self._running() and self._run.task == command.task:
+            self._run.hands.ready(command.agreement, command.ok)
+
     def _note_own_input(self, kind: str, data: dict) -> None:
         """The agent's own clicks and keys are not yours: they must not pause it."""
         if self._hands_off is None:
@@ -204,10 +220,11 @@ class Session:
     def _running(self) -> bool:
         return self._run is not None and not self._run.ended
 
-    async def _begin(self, task: str, request: str, agent: AgentPort) -> None:
+    async def _begin(self, task: str, request: str, agent: AgentPort, *, pictures: bool = False) -> None:
+        """``pictures``: the overlay that sent the task shows a question's picture (it said so in ``ui``)."""
         await self._halt()
         self._driver = agent if isinstance(agent, Driver) else None
-        run = Run(task, self._emit, self._keys_timeout, screen=self._screen)
+        run = Run(task, self._emit, self._keys_timeout, screen=self._screen, hands_timeout=self._hands_timeout)
         self._arbiter.begin(run.say, on_resume=self._resumed, steer=getattr(agent, "steer", None))
         authorize = Authorizer(
             run,
@@ -218,6 +235,7 @@ class Session:
             on_allowed=run.pointed if self._mode == "guide" else lambda title, code: None,
             hands_off=self._hands_off,
             foreground=self._foreground,
+            pictures=pictures,
         )
         if self._hands_off is not None:
             self._hands_off.started()

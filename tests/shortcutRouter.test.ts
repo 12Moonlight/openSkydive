@@ -65,6 +65,57 @@ describe("routeShortcut", () => {
     expect(routeShortcut("allow", working)).toBeNull();
   });
 
+  describe("a question sent with a picture", () => {
+    const PNG = "data:image/png;base64,iVBORw0KGgo=";
+    const ask = (preview: string): OverlayState =>
+      reduce(working, { type: "confirm", task: "t1", id: "c2", question: "Click in the area?", allow: "Allow", preview });
+    const mac = defaultBindings("mac");
+
+    it.each<[string, OverlayState]>([
+      ["before its picture is shown", ask(PNG)],
+      ["when the bridge's picture may not be shown", ask("")],
+      ["when its picture failed to load", reduce(ask(PNG), { type: "ui/pictureFailed", id: "c2" })],
+    ])("cannot be allowed by a key %s, but can be skipped", (_name, asked) => {
+      expect(routeShortcut("allow", asked)).toBeNull();
+      expect(routeKey("Cmd+Enter", mac, asked)).toBeNull();
+      expect(routeShortcut("skip", asked)).toEqual({ type: "answer", allow: false });
+    });
+
+    const reviewed = (): OverlayState =>
+      [
+        { type: "ui/pictureShown", id: "c2" },
+        { type: "ui/partSeen", id: "c2", part: "picture" },
+        { type: "ui/partSeen", id: "c2", part: "question" },
+      ].reduce((state, action) => reduce(state, action as OverlayInput), ask(PNG));
+
+    it("cannot be allowed by a key once its picture is drawn but not yet seen in the panel", () => {
+      const drawn = reduce(ask(PNG), { type: "ui/pictureShown", id: "c2" });
+      expect(routeShortcut("allow", drawn)).toBeNull();
+      const pictureOnly = reduce(drawn, { type: "ui/partSeen", id: "c2", part: "picture" });
+      expect(routeKey("Cmd+Enter", mac, pictureOnly)).toBeNull();
+    });
+
+    it("can be allowed by a key once its picture is shown and it was seen in the panel", () => {
+      const shown = reviewed();
+      expect(routeShortcut("allow", shown)).toEqual({ type: "answer", allow: true });
+      expect(routeKey("Cmd+Enter", mac, shown)).toEqual({ type: "answer", allow: true });
+    });
+
+    it("cannot be allowed by a key once the panel is collapsed, nor after it is opened again until seen anew", () => {
+      const collapsed = reduce(reviewed(), { type: "ui/close" });
+      expect(collapsed.view).toBe("pill");
+      expect(routeShortcut("allow", collapsed)).toBeNull();
+      expect(routeKey("Cmd+Enter", mac, collapsed)).toBeNull();
+      expect(routeShortcut("skip", collapsed)).toEqual({ type: "answer", allow: false });
+      const reopened = reduce(collapsed, { type: "ui/open" });
+      expect(reopened.confirm).toMatchObject({ picture: "pending", seen: [] });
+      expect(routeKey("Cmd+Enter", mac, reopened)).toBeNull();
+      // Even a state that kept "shown" and every part seen cannot be allowed outside the panel.
+      const kept = { ...reviewed(), view: "pill" as const };
+      expect(routeKey("Cmd+Enter", mac, kept)).toBeNull();
+    });
+  });
+
   it("reruns after a failure", () => {
     expect(routeShortcut("rerun", failed)).toEqual({ type: "retry" });
     expect(routeShortcut("rerun", working)).toBeNull();

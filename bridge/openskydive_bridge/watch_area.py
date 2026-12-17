@@ -1,0 +1,620 @@
+"""watch_and_click's area mode: click, again and again, the agreed kind of block inside an area the user agreed to.
+
+For a target with no text that shows somewhere new each time (a game's lit cell). What is held,
+and how hard:
+
+* **Where: a hard limit.** Every click is inside the area, by the bridge's Authorizer (``Agreement``:
+  the app, the window, the area shrunk by ``EDGE``, the number of clicks, the time), which reads the
+  point and the window from the click's own code (``point((x, y), window=n)``). The window: the one
+  asked about (``read(window=n)``, its title and size every time; a resized window stops it, and the
+  driver itself refuses a click on a window that changed size). The app in front: the one the first
+  click brought there, before every later click; where it cannot be read then, no second click.
+* **What: as well as it can be told, and said so when asked.** The model looks only inside the area
+  (``region``: a target there is seen at its own pixels); the block under its point must be the
+  agreed kind (``color_block``: even, the swatch's colour, the same size, no text on it). It stops
+  when the window around the area changes, something comes over the area, or new words show in it
+  (``region_guard``). A small pop-up inside the area, or a dimming layer on a dark page, may not be
+  seen: the question says so.
+* **When: within ``MAX_AGE`` of the picture.** A picture's time is when it was asked for; a click
+  is sent at most ``MAX_AGE`` after it (checked after the bridge's answer), and each click's time
+  from picture to click is in the run log. Between the picture and the click, changes are not seen:
+  the question says so, in the bridge's own words.
+* **Still there after the yes.** The first picture after the yes must still show the agreed block
+  somewhere in the area (``color_block.find``), and the window around it as asked; otherwise
+  nothing is clicked ("it changed while you were asked").
+* **Not stuck, not blind.** A click whose block did not change (colour, evenness, size) in the next
+  picture "did not react";
+  ``NO_REACTION`` of them in a row stop it (the same cell lit twice is still clicked twice). With no
+  target for ``ABSENT_FRAMES`` pictures or ``ABSENT_SECONDS``, it stops.
+
+As in the control mode: asked every time (``always_ask``), the reference taken after the yes and
+held to the picture asked about, every click through the bridge with the agreement, pause, stop,
+a new instruction and your mouse or keyboard ending it within a cycle, and it never brings an app
+to the front itself. Offered where text recognition, the front app and the input by kind
+(``desk_input``) can be read (macOS, Windows).
+
+**The bar steps aside, and you can stop it.** The overlay's bar is above every window, so after the yes
+and before the first click the bridge says ``hands`` busy and waits up to ``hands.READY_TIMEOUT`` for the
+app to answer that the bar lets clicks through and Esc stops the run; without that answer nothing is
+clicked. ``hands`` free follows on every way it ends. The question says how to stop (``TO_STOP``).
+
+**Your input is told apart by kind** (``desk_input.AreaInput``), checked before each look, before the
+model, before the bridge is asked about a click and just before it is sent. The worst case: input that
+begins just after the last check before a click lets that one click go (at most one click after it); a
+key, the wheel, another button or the left button held stop it at the check right after that click
+returns, the pointer at the check after the next look (``WORST_EXTRA_CLICKS``, ``worst_stop_after``).
+"""
+
+import asyncio
+import base64
+import dataclasses
+import json
+import time
+from io import BytesIO
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+from PIL import Image, ImageDraw
+
+from .authorizer import MORE_TEXT, PREVIEW_LIMIT, Agreement, fit_screen_text, fit_target, sent_scrub
+from .color_block import Block, Why, agreed, changed, find, matches
+from .desk_input import AreaInput
+from .locate import MIN_REGION, locate_with
+from .locate_model import Backend
+from .pixels import Unreadable, decode
+from .region_guard import Grid, grid, lines_in, new_text, outside, over, wordy
+from .same_control import buttons_corner, quoted, seen, touches
+from .window_frames import Frame, unusable, window_of
+
+MAX_AREA_SHARE = 0.60  # of the window: an outer limit, not what keeps a click safe
+MAX_SIDE_SHARE = 0.90
+MODEL_SIDE = 448  # the model's input's longer side (gui_actor.SIDE)
+MIN_TARGET_IN_INPUT = 16  # px the agreed block must have in the model's input (provisional: 420x300 measured)
+EDGE = 4  # px inside the area's edge a click must be
+MIN_SCORE = 0.15  # only spares a click where nothing stands out; not what tells the target
+MAX_AGE = 0.6  # s from asking for the picture to sending the click
+CLICK_TIMEOUT = 2.0  # each read is bounded by its reader (``TextFrames``: ``watch_click.CALL_TIMEOUT``)
+MIN_GAP = 0.1  # s between the starts of two clicks
+NO_REACTION = 3
+ABSENT_FRAMES = 15
+ABSENT_SECONDS = 3.0
+# s after the yes in which input is the answer's own, in both modes (watch_click uses this one): input chained to
+# the yes counts as the answer's only up to here, not up to the bridge's 2 s (hands_off.GRACE).
+GRACE = 0.5
+TO_STOP = "To stop: press Esc, or move the mouse."
+WORST_EXTRA_CLICKS = 1  # clicks sent after your input began, at most
+
+
+def worst_stop_after(click_takes: float, read_takes: float) -> float:
+    """The longest from your input to the loop stopping: input just after the check before a click lets that
+    click go; the check when it returns sees a key, the wheel or a button, and the pointer (whose place is read
+    as the click returns) is seen at the check after the next look."""
+    return click_takes + read_takes
+
+
+HALF_SECOND = ("From the picture it looks at to the click there is about half a second in which what happens in the "
+               "area is not seen.")
+TRUE_TO_YOU = ("Every click lands inside this area. Whether it is the thing you mean is as well as the colour, size "
+               "and lack of text can tell: something else that looks the same in the area may be clicked, and a "
+               "small pop-up inside it may not be noticed.")
+
+
+@dataclass
+class Done:
+    text: str
+    clicks: int = 0
+    ended: str = ""
+    record: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Look:
+    frame: Frame
+    image: object
+    lines: tuple  # (text, box) in picture px
+    window: tuple[int, str]
+    grid: Grid
+    content: tuple[int, int]  # the window's part of the picture (without the rulers)
+    scale: float  # capture px per picture px
+    raw: tuple = ()  # (text as read, box): what the question shows
+
+
+Read = Callable[..., Awaitable[tuple[Frame, dict] | str]]
+Authorize = Callable[..., Awaitable[str | None]]
+Call = Callable[[str, dict], Awaitable[Any]]
+
+WHY = {
+    "limit_seconds": "the time limit",
+    "limit_clicks": "the click limit",
+    "paused": "the run was paused",
+    "user_input": "you used the mouse or keyboard",
+    "no_stop_key": "the overlay could not step aside and hold the stop key, so nothing was clicked",
+    "front_changed": "another app came to the front",
+    "front_unknown": "the app in front cannot be read, so it stops after one click",
+    "held": "the bridge did not let the next click run",
+    "no_picture": "no usable picture of the window",
+    "window_changed": "the window is not the one agreed to any more",
+    "outside_changed": "the window around the area changed",
+    "covered": "something came over the area",
+    "new_text": "new words showed in the area",
+    "absent": "the target did not show in the area",
+    "no_reaction": "the clicks did not change anything",
+    "edge": "the target is at the area's edge",
+    "click_failed": "a click failed",
+    "driver_timeout": "the driver did not answer in time",
+    "model": "the local model could not answer",
+    "too_slow": "the pictures were too old to click on, twice",
+    "changed_while_asked": "the window changed while you were asked, so nothing was clicked",
+    "not_a_block": "the first candidate is not a block that can be held to",
+    "bad_area": "the area cannot be used",
+    "no_preview": "the question could not show the area",
+}
+
+
+PREVIEW_SIDE = 480  # px, the overview's longer side (design R2)
+PREVIEW_PAD = 0.20  # of the area's size, the band of the window shown around it
+ZOOM_BELOW = 24  # px: a target shown smaller than this in the overview gets a zoomed view under it
+ZOOM_TARGET = 96  # px the target's longer side has in the zoomed view
+ZOOM_HEIGHT = 200  # px at most
+AREA_INK, TARGET_INK = (255, 140, 0), (230, 0, 90)
+
+
+def _ring(draw, box, point, line: int) -> None:
+    """The candidate block ringed and its point crossed, in the picture drawn on."""
+    draw.rectangle((box[0] - line, box[1] - line, box[2] + line - 1, box[3] + line - 1), outline=TARGET_INK,
+                   width=line)
+    x, y = point
+    arm = max(4, 3 * line)
+    draw.line((x - arm, y, x + arm, y), fill=TARGET_INK, width=line)
+    draw.line((x, y - arm, x, y + arm), fill=TARGET_INK, width=line)
+
+
+def area_preview(content: tuple[int, int], image, area: tuple[int, int, int, int], point: tuple[int, int],
+                 block: Block) -> str | None:
+    """The question's picture, as a JPEG data URL: the area with a band of the window around it, the area
+    outlined, the first target ringed and its point crossed; under it, when the target is small there, the
+    target zoomed. None when no usable picture can be made (the question is then not asked)."""
+    width, height = content
+    pad_x, pad_y = round((area[2] - area[0]) * PREVIEW_PAD), round((area[3] - area[1]) * PREVIEW_PAD)
+    view = (max(0, area[0] - pad_x), max(0, area[1] - pad_y), min(width, area[2] + pad_x),
+            min(height, area[3] + pad_y))
+    if view[2] - view[0] < 1 or view[3] - view[1] < 1:
+        return None
+    ox, oy = view[0], view[1]
+    overview = image.crop(view).convert("RGB")
+    fit = min(PREVIEW_SIDE / overview.width, PREVIEW_SIDE / overview.height)
+    overview = overview.resize((max(1, round(overview.width * fit)), max(1, round(overview.height * fit))))
+    draw = ImageDraw.Draw(overview)
+    line = 2
+
+    def at(x, y):
+        return round((x - ox) * fit), round((y - oy) * fit)
+
+    draw.rectangle((*at(area[0], area[1]), *at(area[2] - 1, area[3] - 1)), outline=AREA_INK, width=line)
+    b = block.box
+    _ring(draw, (*at(b[0], b[1]), *at(b[2], b[3])), at(*point), line)
+    parts = [overview]
+    if min(block.size) * fit < ZOOM_BELOW or overview.height < 120:
+        side = max(block.size) * 4
+        cx, cy = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
+        near = (max(0, cx - side // 2), max(0, cy - side // 2), min(width, cx + side // 2), min(height, cy + side // 2))
+        zoom = min(ZOOM_TARGET / max(block.size), ZOOM_HEIGHT / max(1, near[3] - near[1]),
+                   PREVIEW_SIDE / max(1, near[2] - near[0]))
+        detail = image.crop(near).convert("RGB")
+        detail = detail.resize((max(1, round(detail.width * zoom)), max(1, round(detail.height * zoom))))
+        zx, zy = near[0], near[1]
+
+        def zat(x, y):
+            return round((x - zx) * zoom), round((y - zy) * zoom)
+
+        _ring(ImageDraw.Draw(detail), (*zat(b[0], b[1]), *zat(b[2], b[3])), zat(*point), line)
+        parts.append(detail)
+    gap = 6
+    sheet = Image.new("RGB", (max(p.width for p in parts), sum(p.height for p in parts) + gap * (len(parts) - 1)),
+                      (40, 40, 40))
+    top = 0
+    for part in parts:
+        sheet.paste(part, (0, top))
+        top += part.height + gap
+    for quality in (80, 65, 50, 40):
+        out = BytesIO()
+        sheet.save(out, format="JPEG", quality=quality)
+        url = "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode("ascii")
+        if len(url) <= PREVIEW_LIMIT:
+            return url
+    return None
+
+
+def area_box(region: object, content: tuple[int, int]) -> tuple[int, int, int, int] | str:
+    """The area in the picture's pixels, or why it cannot be one."""
+    if not (isinstance(region, list) and len(region) == 4
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf")
+                    for v in region)):
+        return "`region` must be four numbers [x0, y0, x1, y1]"
+    x0, y0, x1, y1 = (round(v) for v in region)
+    width, height = content
+    if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+        return f"`region` must lie inside the window's part of the picture ({width}x{height} px)"
+    if x1 - x0 < MIN_REGION or y1 - y0 < MIN_REGION:
+        return f"`region` must be at least {MIN_REGION} px each way"
+    if (x1 - x0) * (y1 - y0) > MAX_AREA_SHARE * width * height:
+        return f"`region` may cover at most {MAX_AREA_SHARE:.0%} of the window: give the part the target shows in"
+    if x1 - x0 > MAX_SIDE_SHARE * width or y1 - y0 > MAX_SIDE_SHARE * height:
+        return f"`region` may span at most {MAX_SIDE_SHARE:.0%} of the window's width or height"
+    return x0, y0, x1, y1
+
+
+def placed(area: tuple[int, int, int, int], content: tuple[int, int]) -> str:
+    """Where the area is in the window, in the bridge's own words (never the model's)."""
+    width, height = content
+    cx, cy = (area[0] + area[2]) / 2 / width, (area[1] + area[3]) / 2 / height
+    across = "left" if cx < 1 / 3 else "right" if cx > 2 / 3 else "middle"
+    down = "top" if cy < 1 / 3 else "bottom" if cy > 2 / 3 else "middle"
+    where = "the middle" if across == down == "middle" else f"the {down} {across}".replace("middle middle", "middle")
+    share = (area[2] - area[0]) * (area[3] - area[1]) / (width * height)
+    return (f"x {area[0]} to {area[2]}, y {area[1]} to {area[3]} of the window's {width}x{height} px picture: "
+            f"{where} of the window, about {share:.0%} of it")
+
+
+class AreaClicker:
+    def __init__(self, read: Read, backend: Backend, step: Call, authorize: Authorize, *, watch, holds, front,
+                 revoke, user_moved=None, run=asyncio.to_thread, clock=time.monotonic, sleep=asyncio.sleep,
+                 preview=None, system=None, scrub=None, desk=None, hands_busy=None, hands_free=None):
+        """``desk``: the input by kind (``desk_input``); ``hands_busy(agreement, seconds)`` asks the app to step its
+        bar aside (None once it has, else why not), ``hands_free(agreement)`` says it is over. Without them the
+        area mode does not run."""
+        self._read = read
+        self._backend = backend
+        self._step = step
+        self._authorize = authorize
+        self._watch = watch
+        self._holds = holds
+        self._front = front
+        self._revoke = revoke
+        self._user_moved = user_moved
+        self._run = run
+        self._clock = clock
+        self._sleep = sleep
+        self._system = system
+        self._preview = preview  # (frame, area, point, block) -> a picture for the question, or None
+        self._scrub = scrub if scrub is not None else sent_scrub()  # what the question's text goes through as sent
+        self._desk = desk
+        self._hands_busy = hands_busy
+        self._hands_free = hands_free
+
+    async def __call__(self, app, target: str, region: object, seconds: float, most: int, click_code,
+                       title: str) -> Done:
+        record: dict = {"mode": "area", "target_len": len(target), "max_seconds": seconds, "max_clicks": most,
+                        "cycles": []}
+        if self._front is None or self._front() is None:
+            record.update(clicks=0, ended="unsafe")
+            return Done("Not run: the app in front cannot be read here, so the area mode could not stop when another "
+                        "app comes to the front.", ended="unsafe", record=record)
+        if self._hands_busy is None or self._hands_free is None:
+            record.update(clicks=0, ended="unsafe")
+            return Done("Not run: the overlay cannot be asked here to step aside and hold Esc as the stop key.",
+                        ended="unsafe", record=record)
+        watch = AreaInput(self._watch, self._desk, self._clock) if self._desk is not None else None
+        if watch is None or not watch.readable():
+            record.update(clicks=0, ended="unsafe")
+            return Done("Not run: the pointer and the input by kind cannot be read here, so the area mode could not "
+                        "tell your mouse and keyboard from its own clicks.", ended="unsafe", record=record)
+        note = await self._authorize(title, click_code(app, 0, 0), probe=True)
+        if note is not None:
+            record.update(clicks=0, ended="refused")
+            return Done(note, ended="refused", record=record)
+        first: dict = {}
+        record["first"] = first
+        looked = await self._look(app, None, first)
+        if isinstance(looked, tuple):
+            return self._ended(looked, record)
+        area = area_box(region, looked.content)
+        if isinstance(area, str):
+            return self._ended(("bad_area", area), record)
+        if touches(area, buttons_corner(looked.content, looked.scale, self._system)):
+            return self._ended(("bad_area", "`region` must leave out the window's own close, minimize and zoom "
+                                            "buttons in its corner"), record)
+        found = await self._point(looked, area, target, first)
+        if isinstance(found, tuple) and isinstance(found[0], str):
+            return self._ended(found, record)
+        x, y = found
+        block = agreed(looked.image, x, y, area, looked.lines)
+        if isinstance(block, str):
+            return self._ended(("not_a_block", block), record)
+        scale = min(1.0, MODEL_SIDE / max(area[2] - area[0], area[3] - area[1]))
+        if min(block.size) * scale < MIN_TARGET_IN_INPUT:
+            return self._ended(("bad_area", f"the target, {block.size[0]}x{block.size[1]} px, is too small for the "
+                                            "model in an area this large: give a smaller area around where it shows"),
+                               record)
+        words = lines_in(looked.lines, area)
+        window = looked.window[0]
+        inner = (area[0] + EDGE, area[1] + EDGE, area[2] - EDGE, area[3] - EDGE)
+        agreement = Agreement(app, inner, most, float("inf"), self._clock, window=window)
+        read = lines_in(looked.raw, area)
+        question = self._question(app, area, looked, block, [line for line in read if wordy(line)], bool(read),
+                                  most, seconds)
+        picture = self._preview(looked.content, looked.image, area, (x, y), block) if self._preview else None
+        if picture is None:  # never asked without the picture of what it agrees to
+            return self._ended(("no_preview", "no picture of the area could be made for the question"), record)
+        # Scrubbed, then cut: what the overlay gets keeps to 8 lines of 80, and says when lines were left out.
+        shown = fit_screen_text(read, self._scrub)
+        note = await self._authorize(question, click_code(app, x, y, window), always_ask=True, repeat=agreement,
+                                     preview=picture, screen_text=shown, target=fit_target(target, self._scrub))
+        del picture
+        if note is not None:
+            record.update(clicks=0, ended="refused")
+            return Done(note, ended="refused", record=record)
+        asked = dataclasses.replace(looked, frame=None, image=None)  # the loop keeps no whole picture
+        del looked
+        try:
+            return await self._loop(app, target, area, asked, block, words, agreement, seconds, most, click_code,
+                                    record, watch)
+        finally:
+            self._revoke(agreement)
+
+    def _question(self, app, area, looked: Look, block: Block, words: list[str], any_text: bool, most,
+                  seconds) -> str:
+        """The bridge's own words only. The area's lines that are more than numbers are counted in a warning, not
+        quoted: the window's text goes in ``screen_text`` alone, which the overlay shows and remote clients never
+        get (the question itself reaches them). What the assistant wrote is shown apart too."""
+        return (f"Click in {app}, again and again, {block.describe()} wherever one shows inside the area "
+                f"{placed(area, looked.content)} (outlined in the picture); up to {most} clicks within {seconds:g} s."
+                + (f" There is text in the area ({len(words)} line{'s' if len(words) != 1 else ''} that "
+                   f"{'are' if len(words) != 1 else 'is'} more than numbers, shown below with the window's text); "
+                   "it is not clicked." if words
+                   else "" if any_text else " There is no text in the area.")
+                + f" It stops when the window around the area changes, something comes over the area, new words "
+                f"show in it, another app comes to the front, or you use the mouse or keyboard. {TRUE_TO_YOU} "
+                f"{HALF_SECOND} {TO_STOP}")
+
+    async def _loop(self, app, target, area, asked: Look, block: Block, words, agreement, seconds, most, click_code,
+                    record, watch: AreaInput) -> Done:
+        """After the yes: the bar steps aside first (else nothing is clicked), and is handed back however it ends."""
+        holds = self._holds()
+        watch.started(grace=GRACE)  # your input from the yes on is yours, the wait for the overlay included
+        try:
+            why = await self._hands_busy(agreement, seconds)
+            if why is not None:
+                record.update(clicks=0, ended="no_stop_key")
+                return Done(f"Not run: {WHY['no_stop_key']} ({why}).", ended="no_stop_key", record=record)
+            return await self._clicks(app, target, area, asked, block, words, agreement, seconds, most, click_code,
+                                      record, watch, holds)
+        finally:
+            self._hands_free(agreement)
+
+    def _stop(self, watch: AreaInput, holds: int) -> tuple[str, str] | None:
+        """A pause, or your input, since the loop began: why it ends here, or None."""
+        if self._holds() != holds:
+            return "paused", ""
+        why = watch.why()
+        return ("user_input", why) if why is not None else None
+
+    async def _clicks(self, app, target, area, asked: Look, block: Block, words, agreement, seconds, most,
+                      click_code, record, watch: AreaInput, holds: int) -> Done:
+        clicks, ended, detail = 0, "", ""
+        started = self._clock()
+        agreement.until = started + seconds
+        window = asked.window
+        reference: Grid | None = None
+        previous: Grid | None = None
+        last_click: float | None = None
+        clicked_block: Block | None = None
+        front: int | None = None
+        no_reaction = stale = misses = 0
+        last_seen = started
+        try:
+            while True:
+                if clicks >= most:
+                    ended = "limit_clicks"
+                    break
+                if self._clock() - started >= seconds:
+                    ended = "limit_seconds"
+                    break
+                stop = self._stop(watch, holds)  # before the look
+                if stop is not None:
+                    ended, detail = stop
+                    break
+                cycle: dict = {}
+                record["cycles"].append(cycle)
+                looked = await self._look(app, window[0], cycle)
+                if isinstance(looked, tuple):
+                    ended, detail = looked
+                    break
+                if looked.window[1] != window[1] or looked.content != asked.content:
+                    ended, detail = "window_changed", "its title or size is not the one asked about"
+                    break
+                if reference is None:  # the first picture after the yes: still the window asked about?
+                    why = outside(asked.grid, looked.grid, area)
+                    if why is None and find(looked.image, area, block, looked.lines) is None:
+                        why = f"{block.describe()} no longer shows anywhere in the area"
+                    if why is not None:
+                        ended, detail = "changed_while_asked", why
+                        break
+                    reference = looked.grid
+                why = outside(reference, looked.grid, area)
+                if why is not None:
+                    ended, detail = "outside_changed", why
+                    break
+                if previous is not None:
+                    why = over(previous, looked.grid, area)
+                    if why is not None:
+                        ended, detail = "covered", why
+                        break
+                previous = looked.grid
+                why = new_text(words, lines_in(looked.lines, area))
+                if why is not None:
+                    ended, detail = "new_text", why
+                    break
+                if clicked_block is not None:  # did the last click change its block?
+                    reacted = changed(looked.image, clicked_block)
+                    cycle["reacted"] = reacted
+                    no_reaction = 0 if reacted else no_reaction + 1
+                    clicked_block = None
+                    if no_reaction >= NO_REACTION:
+                        ended = "no_reaction"
+                        detail = f"{NO_REACTION} clicks in a row left their block as it was"
+                        break
+                stop = self._stop(watch, holds)  # before the model
+                if stop is not None:
+                    ended, detail = stop
+                    break
+                found = await self._point(looked, area, target, cycle)
+                hit = miss = None
+                if isinstance(found, tuple) and isinstance(found[0], str):
+                    if found[0] != "absent":
+                        ended, detail = found
+                        break
+                    miss = found[1]
+                else:
+                    x, y = found
+                    hit = matches(looked.image, x, y, area, block, looked.lines)
+                    if isinstance(hit, str):
+                        miss, hit = hit, None
+                if hit is None:
+                    # The run log gets the reason's code alone: its text may quote the window's (run_log: no window
+                    # text). The text goes to the answer only.
+                    cycle["miss"] = getattr(miss, "code", "other")
+                    misses += 1
+                    if misses >= ABSENT_FRAMES or self._clock() - last_seen >= ABSENT_SECONDS:
+                        ended, detail = "absent", miss or ""
+                        break
+                    continue
+                misses, last_seen = 0, self._clock()
+                if not (area[0] + EDGE <= x <= area[2] - EDGE and area[1] + EDGE <= y <= area[3] - EDGE):
+                    ended, detail = "edge", f"({x}, {y}) is within {EDGE} px of the area's edge"
+                    break
+                if last_click is not None:
+                    wait = last_click + MIN_GAP - self._clock()
+                    if wait > 0:
+                        await self._sleep(wait)
+                stop = self._stop(watch, holds)  # before the bridge is asked about the click
+                if stop is not None:
+                    ended, detail = stop
+                    break
+                if clicks and front is None:
+                    ended, detail = "front_unknown", ("after the first click the app in front could not be read, so "
+                                                      "another app coming to the front could not be told")
+                    break
+                if front is not None and self._front() != front:
+                    ended = "front_changed"
+                    break
+                if self._clock() - looked.frame.taken_at > MAX_AGE:  # look again rather than ask about an old one
+                    stale += 1
+                    cycle["late_ms"] = round((self._clock() - looked.frame.taken_at) * 1000, 1)
+                    if stale >= 2:
+                        ended = "too_slow"
+                        detail = f"{self._clock() - looked.frame.taken_at:.2f} s from asking for the picture"
+                        break
+                    continue
+                if self._clock() - started >= seconds:  # the look and the model took the last of the time
+                    ended = "limit_seconds"
+                    break
+                code = click_code(app, x, y, window[0])
+                note = await self._authorize(f"Click {quoted(target)}", code, repeat=agreement)
+                if note is not None:
+                    ended, detail = "held", note
+                    break
+                sent = self._clock()
+                age = sent - looked.frame.taken_at
+                if age > MAX_AGE:  # the bridge's answer took the time: this one is not sent, and it ends here
+                    cycle["late_ms"] = round(age * 1000, 1)
+                    ended, detail = "too_slow", f"{age:.2f} s from asking for the picture to the click"
+                    break
+                stop = self._stop(watch, holds)  # just before it is sent
+                if stop is not None:
+                    ended, detail = stop
+                    break
+                cycle["read_to_click_ms"] = round(age * 1000, 1)  # only clicks that are sent
+                stale = 0
+                watch.acting()
+                last_click = sent
+                try:
+                    result = await asyncio.wait_for(self._step("computer_use", {"title": f"Click {quoted(target)}",
+                                                                                "code": code}), CLICK_TIMEOUT)
+                except TimeoutError:
+                    ended, detail = "driver_timeout", f"the click did not finish within {CLICK_TIMEOUT:g} s"
+                    break
+                finally:
+                    watch.acted()
+                cycle["click_ms"] = round((self._clock() - sent) * 1000, 1)
+                if getattr(result, "isError", False):
+                    ended, detail = "click_failed", _text(result)
+                    break
+                clicks += 1
+                clicked_block = hit
+                if front is None:
+                    front = self._front()  # the first click brought the app forward, as you were told
+        except asyncio.CancelledError:
+            record.update(clicks=clicks, ended="stopped", seconds=round(self._clock() - started, 3))
+            raise
+        if ended == "user_input" and self._user_moved is not None:
+            self._user_moved()  # as the bridge does for any step: the run pauses for you
+        elapsed = self._clock() - started
+        record.update(clicks=clicks, ended=ended, seconds=round(elapsed, 3))
+        ages = [c["read_to_click_ms"] for c in record["cycles"] if "read_to_click_ms" in c]
+        if ages:
+            record["read_to_click_ms"] = sorted(ages)
+        text = f"Clicked {quoted(target)} {clicks} times in {elapsed:.1f} s inside the area; stopped: {WHY[ended]}"
+        return Done(text + (f" ({detail})." if detail else "."), clicks, ended, record)
+
+    def _ended(self, found: tuple, record: dict) -> Done:
+        ended, detail = found
+        record.update(clicks=0, ended=ended)
+        return Done(f"Not run: {WHY[ended]} ({detail}).", ended=ended, record=record)
+
+    async def _look(self, app, window: int | None, cycle: dict) -> Look | tuple[str, str]:
+        started = self._clock()
+        got = await self._read(app, window=window)
+        cycle["frame_ms"] = round((self._clock() - started) * 1000, 1)
+        if isinstance(got, str):
+            return "no_picture", got
+        frame, found = got
+        why = unusable(frame)
+        if why is not None:
+            return "no_picture", why
+        which = window_of(frame.caption)
+        if which is None:
+            return "no_picture", "the picture does not say which window it is of"
+        try:
+            image = decode(frame.data)
+        except Unreadable as error:
+            return "no_picture", str(error)
+        view = seen(frame, image, found, need_text=False)
+        if isinstance(view, str):
+            return "no_picture", view
+        return Look(frame, image, view.lines, which, grid(image, view.content), view.content, view.scale,
+                    _as_read(found, view.scale))
+
+    async def _point(self, looked: Look, area, target: str, cycle: dict) -> tuple:
+        """The model's point inside the area, in the picture's pixels; or ("absent", why), or an end reason."""
+        crop = looked.image.crop(area)
+        started = self._clock()
+        point = await locate_with(self._backend, crop, target, self._run, cycle)
+        cycle["model_ms"] = round((self._clock() - started) * 1000, 1)
+        if isinstance(point, str):
+            return "model", point
+        cycle["confidence"] = round(point.confidence, 3)
+        if point.confidence < MIN_SCORE:
+            return "absent", Why(f"nothing stood out (score {point.confidence:.2f})", "low_score")
+        x, y = round(point.x) + area[0], round(point.y) + area[1]
+        if not (area[0] <= x < area[2] and area[1] <= y < area[3]):
+            return "absent", Why("the model pointed outside the area", "model_outside_area")
+        return x, y
+
+
+def _as_read(found: dict, scale: float) -> tuple:
+    """The text lines as the window shows them (``seen`` keeps them folded, for comparing), in picture px."""
+    lines = []
+    for item in found.get("elements") or []:
+        if (isinstance(item, list) and len(item) == 5 and isinstance(item[0], str)
+                and all(isinstance(v, (int, float)) for v in item[1:])):
+            label, left, top, width, height = item
+            lines.append((" ".join(label.split()), (int(left / scale), int(top / scale),
+                                                    int((left + width) / scale + 0.999),
+                                                    int((top + height) / scale + 0.999))))
+    return tuple(lines)
+
+
+def _text(result: Any) -> str:
+    blocks = getattr(result, "content", None) or []
+    return " ".join(" ".join(getattr(block, "text", "") or "" for block in blocks).split())[:300]

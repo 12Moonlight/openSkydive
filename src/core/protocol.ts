@@ -23,18 +23,47 @@ export type AgentEvent =
       h: number;
       label: string;
     }
-  | { type: "confirm"; task: string; id: string; question: string; allow: string }
+  /**
+   * `question` is the bridge's own words. `preview` is a picture of what is asked about: present whenever the
+   * bridge sent one, and the empty string when what it sent may not be shown (see `isPreviewDataUrl`), so the
+   * overlay can refuse to allow it. `screen_text` is text read from the person's window in the area, and
+   * `target` the assistant's own words for what it will click; each is left out when it breaks its limits, and
+   * `preview` is then the empty string too, so the question cannot be allowed without what it says is shown.
+   */
+  | {
+      type: "confirm";
+      task: string;
+      id: string;
+      question: string;
+      allow: string;
+      preview?: string;
+      screen_text?: string[];
+      target?: string;
+    }
   | { type: "paused"; task: string; reason: string; resumable: boolean }
   | { type: "resumed"; task: string }
   /** A step is about to press keys (active) or is over. The core handles it; the overlay never sees it. */
   | { type: "keys"; task: string; active: boolean }
+  /**
+   * An area agreement holds (`busy`, until `until_ms`, Unix ms) or is over (`free`; any state the overlay does not
+   * know counts as free). While busy the bar lets the agent's clicks through. The core answers busy with
+   * `hands_ready` and hands the overlay its own hands lines; a `free` from the core may carry a `notice` when the
+   * bar could not be made clickable again.
+   */
+  | { type: "hands"; task: string; state: HandsState; agreement: string; until_ms?: number; notice?: string }
   | { type: "undone"; task: string; summary: string }
   | { type: "done"; task: string; summary: string; steps: number }
   | { type: "failed"; task: string; reason: string; detail: string }
   | { type: "stopped"; task: string };
 
+export type HandsState = "busy" | "free";
+
+/** What this overlay can show, sent with every request: it shows a confirm's picture, and allows none without it. */
+export type UiFeature = "confirm_picture";
+export const OVERLAY_UI: UiFeature[] = ["confirm_picture"];
+
 export type AgentCommand =
-  | { type: "start"; task: string; text: string; mode: Mode }
+  | { type: "start"; task: string; text: string; mode: Mode; ui: UiFeature[] }
   | { type: "drive"; task: string; text: string; mode: Mode }
   | {
       type: "follow_up";
@@ -43,13 +72,16 @@ export type AgentCommand =
       /** What the task asked and how it ended, for a bridge that has no memory of it. */
       previous_request?: string;
       previous_summary?: string;
+      ui: UiFeature[];
     }
   | { type: "stop"; task: string }
   | { type: "pause"; task: string }
   | { type: "resume"; task: string }
   | { type: "answer"; task: string; id: string; allow: boolean }
   | { type: "set_mode"; mode: Mode }
-  | { type: "keys_ready"; task: string };
+  | { type: "keys_ready"; task: string }
+  /** The core's answer to a `hands` busy: ok once the bar lets clicks through and Esc stops the task. */
+  | { type: "hands_ready"; task: string; agreement: string; ok: boolean };
 
 type FieldKind = "string" | "number" | "boolean";
 type EventType = AgentEvent["type"];
@@ -74,6 +106,7 @@ const EVENT_FIELDS: Record<EventType, Record<string, FieldKind>> = {
   paused: { task: "string", reason: "string", resumable: "boolean" },
   resumed: { task: "string" },
   keys: { task: "string", active: "boolean" },
+  hands: { task: "string", state: "string", agreement: "string" },
   undone: { task: "string", summary: "string" },
   done: { task: "string", summary: "string", steps: "number" },
   failed: { task: "string", reason: "string", detail: "string" },
@@ -93,6 +126,41 @@ const parseJson = (line: string): unknown => {
   }
 };
 
+/** The longest `preview` accepted: 96 KiB of data URL. */
+export const PREVIEW_MAX_LENGTH = 98304;
+
+const PREVIEW_DATA_URL = /^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/=]+$/;
+
+/**
+ * True only for a small inline JPEG or PNG: no remote URL, no script, no SVG.
+ * Nothing else may ever reach an `<img src>` from a confirm.
+ */
+export function isPreviewDataUrl(value: unknown): value is string {
+  return typeof value === "string" && value.length <= PREVIEW_MAX_LENGTH && PREVIEW_DATA_URL.test(value);
+}
+
+/** At most this many lines of screen text, each at most `SCREEN_TEXT_MAX_CHARS` characters. */
+export const SCREEN_TEXT_MAX_LINES = 8;
+export const SCREEN_TEXT_MAX_CHARS = 80;
+export const TARGET_MAX_CHARS = 200;
+
+/** Characters as the bridge counts them: code points, not UTF-16 units. */
+const chars = (text: string): number => [...text].length;
+
+/** Screen text the overlay may show: a list of at most 8 strings of at most 80 characters each. */
+export function isScreenText(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= SCREEN_TEXT_MAX_LINES &&
+    value.every((line) => typeof line === "string" && chars(line) <= SCREEN_TEXT_MAX_CHARS)
+  );
+}
+
+/** The assistant's description of its target: a string of at most 200 characters. */
+export function isTarget(value: unknown): value is string {
+  return typeof value === "string" && chars(value) <= TARGET_MAX_CHARS;
+}
+
 /** Reads one line from the bridge. Anything that is not a well-formed event is `null`. */
 export function parseEvent(line: string): AgentEvent | null {
   const json = parseJson(line);
@@ -103,6 +171,23 @@ export function parseEvent(line: string): AgentEvent | null {
   for (const [name, kind] of Object.entries(fields)) {
     if (typeof json[name] !== kind) return null;
     event[name] = json[name];
+  }
+  if (event["type"] === "hands") {
+    // An unknown state never leaves the bar unclickable: it is free.
+    if (event["state"] !== "busy") event["state"] = "free";
+    if (typeof json["until_ms"] === "number") event["until_ms"] = json["until_ms"];
+    if (typeof json["notice"] === "string") event["notice"] = json["notice"];
+  }
+  if (event["type"] === "confirm") {
+    // A picture that was sent stays a picture question even when it may not be shown: "" marks it missing.
+    if ("preview" in json) event["preview"] = isPreviewDataUrl(json["preview"]) ? json["preview"] : "";
+    // Text that was sent but breaks its limits is not "no text": the question says it is shown, so it is a
+    // picture question that cannot be shown in full, and cannot be allowed.
+    const textBroken = "screen_text" in json && !isScreenText(json["screen_text"]);
+    const targetBroken = "target" in json && !isTarget(json["target"]);
+    if (textBroken || targetBroken) event["preview"] = "";
+    if (isScreenText(json["screen_text"])) event["screen_text"] = [...json["screen_text"]];
+    if (isTarget(json["target"])) event["target"] = json["target"];
   }
   return event as AgentEvent;
 }

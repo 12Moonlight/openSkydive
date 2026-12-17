@@ -1,9 +1,20 @@
 import { el } from "./dom";
 import { icon, type IconName } from "./icons";
 import { elapsed, stepMeta } from "../core/format";
-import { guideComplete, isRunning, type OverlayState, type Phase } from "../core/overlayState";
+import {
+  asksWithPicture,
+  canAllow,
+  partsToSee,
+  type AskPart,
+  guideComplete,
+  HANDS_BUSY,
+  isRunning,
+  PICTURE_MAX_SIDE,
+  type OverlayState,
+  type Phase,
+} from "../core/overlayState";
 import type { Intent } from "../core/intent";
-import type { Mode } from "../core/protocol";
+import { isPreviewDataUrl, type Mode } from "../core/protocol";
 import { NO_KEY_LABELS, type KeyLabels } from "../core/shortcuts";
 import { VOICE_UNAVAILABLE } from "./voice";
 
@@ -11,6 +22,68 @@ export type { Intent };
 
 export type Emit = (intent: Intent) => void;
 export type Show = (state: OverlayState) => void;
+
+/**
+ * How the view tells what is within the panel's visible scroll area: where an element's top and bottom edges are,
+ * in one set of coordinates for every element, and a way to look again once the page is laid out. A page that
+ * cannot be seen at all (`hidden`: its window minimised, covered or on another Space) sees nothing, wherever its
+ * parts are laid out; `onShown` says when it can be seen again.
+ */
+export interface Seeing {
+  edges(node: Element): { top: number; bottom: number };
+  later(run: () => void): void;
+  hidden?(): boolean;
+  onShown?(run: () => void): void;
+}
+
+const pageHidden = (): boolean => typeof document !== "undefined" && document.hidden;
+
+/** Calls `run` once, the next time the page can be seen. */
+function onceShown(run: () => void): void {
+  const shown = (): void => {
+    if (pageHidden()) return;
+    document.removeEventListener("visibilitychange", shown);
+    run();
+  };
+  document.addEventListener("visibilitychange", shown);
+}
+
+/** Runs `run` on the next frame, or on a timer if no frame comes first; once. */
+function nextFrame(run: () => void): void {
+  if (typeof requestAnimationFrame !== "function") {
+    queueMicrotask(run);
+    return;
+  }
+  // WebKit runs no animation frames in a page that is not on screen (seen in WKWebView offscreen,
+  // qa/overlay-webkit), so a timer looks again too: whichever comes first, once.
+  let done = false;
+  const once = (): void => {
+    if (done) return;
+    done = true;
+    run();
+  };
+  requestAnimationFrame(once);
+  setTimeout(once, LOOK_AGAIN_MS);
+}
+
+export const PAGE_SEEING: Seeing = {
+  edges: (node) => {
+    const { top, bottom } = node.getBoundingClientRect();
+    return { top, bottom };
+  },
+  // A hidden page waits until it can be seen: the timer must not count a covered window's parts as looked at.
+  later: (run) => (pageHidden() ? onceShown(() => nextFrame(run)) : nextFrame(run)),
+  hidden: pageHidden,
+  onShown: (run) => {
+    if (typeof document === "undefined") return;
+    document.addEventListener("visibilitychange", () => {
+      if (!pageHidden()) run();
+    });
+  },
+};
+
+/** How long the panel waits for a frame before looking again without one. */
+export const LOOK_AGAIN_MS = 100;
 
 type Tone = "blue" | "amber" | "green" | "red";
 
@@ -144,6 +217,151 @@ class Optional {
   }
 }
 
+const PREVIEW_ALT = "The area the clicks are limited to";
+export const PICTURE_MISSING = "No picture of the area could be shown, so this cannot be allowed.";
+export const OPEN_TO_REVIEW = "Open the panel to review";
+const BRIDGE_LABEL = "openSkydive";
+const SCREEN_TEXT_LABEL = "Text in the area, as read from your window";
+const TARGET_LABEL = "The assistant describes it as";
+
+/** The picture an open question may carry; nothing else ever becomes its `src`. */
+function confirmPreview(state: OverlayState): string {
+  const confirm = state.phase === "confirm" ? state.confirm : null;
+  if (confirm === null || confirm.picture === "missing") return "";
+  return isPreviewDataUrl(confirm.preview) ? confirm.preview : "";
+}
+
+const fitsOnScreen = (image: HTMLImageElement): boolean =>
+  image.naturalWidth > 0 &&
+  image.naturalHeight > 0 &&
+  image.naturalWidth <= PICTURE_MAX_SIDE &&
+  image.naturalHeight <= PICTURE_MAX_SIDE;
+
+/**
+ * A question's picture, under the question and never over its buttons. It says whether it could be drawn:
+ * only a picture that loaded, at most `PICTURE_MAX_SIDE` pixels each way, counts as shown.
+ * It is in the page only while the question is open; once it closes the picture is let go.
+ */
+class Preview {
+  readonly node: HTMLElement;
+  /** The picture drawn now, if any. */
+  image: HTMLImageElement | null = null;
+  private shown = "";
+
+  constructor(
+    private readonly parent: HTMLElement,
+    private readonly before: () => Node | null,
+    private readonly report: (id: string, shown: boolean) => void,
+  ) {
+    this.node = el("div", { class: "preview" });
+  }
+
+  update(source: string, id: string): void {
+    if (source === "") {
+      this.node.remove();
+      this.image?.removeAttribute("src");
+      this.image = null;
+      this.shown = "";
+      return;
+    }
+    const key = `${id}\n${source}`;
+    if (key !== this.shown) {
+      this.image?.removeAttribute("src");
+      // A new image for each question, so a late answer from an earlier one names that one's id.
+      const image = el("img", { alt: PREVIEW_ALT, "data-part": "preview", draggable: "false" });
+      // A picture let go of since says nothing: only the one in the page now can be shown.
+      image.addEventListener("load", () => this.image === image && this.report(id, fitsOnScreen(image)));
+      image.addEventListener("error", () => this.image === image && this.report(id, false));
+      image.setAttribute("src", source);
+      this.node.replaceChildren(image);
+      this.image = image;
+      this.shown = key;
+    }
+    if (this.node.parentNode !== this.parent) this.parent.insertBefore(this.node, this.before());
+  }
+}
+
+/**
+ * Which parts of a picture question have been within the panel's visible scroll area: a part counts once its top
+ * edge and its bottom edge have each been inside it, at the same time or as the person scrolled, so a part taller
+ * than the area counts once it was scrolled through. The question's buttons, which stay at the bottom of the area,
+ * cover what is under them. A part, or an area, with no height is not seen.
+ */
+class SeenParts {
+  private id = "";
+  private wanted: [AskPart, HTMLElement][] = [];
+  private readonly edges = new Map<AskPart, { top: boolean; bottom: boolean }>();
+  private waiting = false;
+
+  constructor(
+    private readonly scroller: HTMLElement,
+    private readonly cover: HTMLElement,
+    private readonly seeing: Seeing,
+    private readonly report: (id: string, part: AskPart) => void,
+  ) {
+    scroller.addEventListener("scroll", () => this.check(), { passive: true });
+    if (typeof ResizeObserver === "function") new ResizeObserver(() => this.check()).observe(scroller);
+    seeing.onShown?.(() => this.check());
+  }
+
+  /** Watches these parts of the question `id`, those not seen yet; for another question, from the start. */
+  watch(id: string, parts: [AskPart, HTMLElement][]): void {
+    if (id !== this.id) this.edges.clear();
+    this.id = id;
+    this.wanted = parts;
+    if (id === "" || parts.length === 0 || this.waiting) return;
+    this.waiting = true;
+    this.seeing.later(() => {
+      this.waiting = false;
+      this.check();
+    });
+  }
+
+  /** The question left the panel: whatever was seen of it counts for nothing. */
+  forget(): void {
+    this.watch("", []);
+  }
+
+  private check(): void {
+    if (this.id === "" || this.wanted.length === 0) return;
+    // Nothing on a page that cannot be seen has been looked at, however it is laid out.
+    if (this.seeing.hidden?.() === true) return;
+    const area = this.seeing.edges(this.scroller);
+    const cover = this.seeing.edges(this.cover);
+    const bottom = cover.bottom > cover.top && cover.top > area.top ? Math.min(area.bottom, cover.top) : area.bottom;
+    if (bottom - area.top <= 0) return;
+    const inside = (y: number): boolean => y >= area.top - 1 && y <= bottom + 1;
+    for (const [part, node] of this.wanted) {
+      const { top, bottom: end } = this.seeing.edges(node);
+      if (end - top <= 0) continue;
+      const seen = this.edges.get(part) ?? { top: false, bottom: false };
+      seen.top ||= inside(top);
+      seen.bottom ||= inside(end);
+      this.edges.set(part, seen);
+      if (seen.top && seen.bottom) this.report(this.id, part);
+    }
+  }
+}
+
+/** A labelled part of a question: who says it, then what is said, always as plain text. */
+class AskBlock {
+  readonly node: HTMLElement;
+  private readonly label: HTMLElement;
+
+  constructor(
+    part: string,
+    label: string,
+    readonly body: HTMLElement,
+  ) {
+    this.label = el("span", { class: "ask-label" }, [label]);
+    this.node = el("div", { class: `ask-block ${part}`, "data-part": part }, [this.label, body]);
+  }
+
+  labelShown(shown: boolean): void {
+    setShown(this.label, shown);
+  }
+}
+
 const firstLine = (text: string): string => text.split("\n")[0] ?? "";
 
 function guideMeta(state: OverlayState): string {
@@ -163,10 +381,13 @@ const guideButton = (state: OverlayState): ButtonSpec => ({
   primary: true,
 });
 
-const answerButtons = (state: OverlayState): ButtonSpec[] => [
-  { label: state.confirm?.allow ?? "Allow", intent: { type: "answer", allow: true }, primary: true, key: "allow" },
-  { label: "Skip", intent: { type: "answer", allow: false }, key: "skip" },
-];
+const SKIP: ButtonSpec = { label: "Skip", intent: { type: "answer", allow: false }, key: "skip" };
+
+/** Allow is offered only when the question may be allowed now: a picture question waits for its picture. */
+const answerButtons = (state: OverlayState): ButtonSpec[] =>
+  canAllow(state)
+    ? [{ label: state.confirm?.allow ?? "Allow", intent: { type: "answer", allow: true }, primary: true, key: "allow" }, SKIP]
+    : [SKIP];
 
 // ---- the pill ---------------------------------------------------------------------------------
 
@@ -188,6 +409,18 @@ function withSharing(line: PillLine, state: OverlayState): PillLine {
 }
 
 function pillLine(state: OverlayState): PillLine {
+  const line = phaseLine(state);
+  // A failed restore is shown over everything, the bar may not take clicks; but a question keeps its title, the
+  // notice going under it.
+  if (state.handsNotice !== "") {
+    return state.phase === "confirm" ? { ...line, meta: state.handsNotice } : { ...line, title: state.handsNotice, meta: "" };
+  }
+  // The pill cannot be clicked while the bar lets clicks through: it offers no buttons, only the stop key.
+  if (state.hands !== null) return { title: HANDS_BUSY, meta: "", tag: "", buttons: [] };
+  return line;
+}
+
+function phaseLine(state: OverlayState): PillLine {
   const meta = state.step === null ? "" : stepMeta(state.step.n, state.elapsedMs);
   switch (state.phase) {
     case "idle":
@@ -206,6 +439,8 @@ function pillLine(state: OverlayState): PillLine {
     case "paused":
       return { title: state.message, meta: "", tag: "", buttons: state.resumable ? [RESUME, STOP] : [EXPAND, STOP] };
     case "confirm":
+      // A question with a picture is answered in the panel only: the pill can show neither it nor its allow.
+      if (asksWithPicture(state)) return { title: OPEN_TO_REVIEW, meta: "", tag: "", buttons: [EXPAND, SKIP] };
       return { title: state.confirm?.question ?? "", meta: "", tag: "", buttons: answerButtons(state) };
     case "undone":
       return { title: state.message, meta: "Undone", tag: "", buttons: [EXPAND, STOP] };
@@ -282,7 +517,13 @@ class Panel {
   private readonly steps: HTMLOListElement;
   private readonly ask: HTMLElement;
   private readonly question: HTMLElement;
+  private readonly questionBlock: AskBlock;
+  private readonly askPreview: Preview;
+  private readonly pictureMissing: HTMLElement;
+  private readonly screenText: AskBlock;
+  private readonly target: AskBlock;
   private readonly askButtons: ButtonRow;
+  private readonly seenParts: SeenParts;
   private readonly result: HTMLElement;
   private readonly answer: HTMLElement;
   private readonly detail: HTMLElement;
@@ -294,6 +535,7 @@ class Panel {
   constructor(
     emit: Emit,
     private readonly voice: boolean,
+    seeing: Seeing,
   ) {
     this.dot = el("span", { class: "dot" });
     this.status = el("span", { class: "status", "data-part": "status" });
@@ -344,8 +586,19 @@ class Panel {
     this.nowButtons = new ButtonRow(emit, "actions");
     this.steps = el("ol", { class: "steps", "data-part": "steps" });
     this.question = el("p", { class: "question", "data-part": "question" });
+    this.questionBlock = new AskBlock("question-block", BRIDGE_LABEL, this.question);
+    this.pictureMissing = el("p", { class: "picture-missing", "data-part": "picture-missing", role: "alert" }, [PICTURE_MISSING]);
+    this.screenText = new AskBlock("screen-text", SCREEN_TEXT_LABEL, el("ul", { class: "screen-lines" }));
+    this.target = new AskBlock("target", TARGET_LABEL, el("p", { class: "target-text" }));
     this.askButtons = new ButtonRow(emit, "actions");
-    this.ask = el("div", { class: "ask" }, [this.question, this.askButtons.node]);
+    this.ask = el("div", { class: "ask", "data-part": "ask" }, [
+      this.questionBlock.node,
+      this.pictureMissing,
+      this.screenText.node,
+      this.target.node,
+      this.askButtons.node,
+    ]);
+    this.askPreview = new Preview(this.ask, () => this.pictureMissing, (id, shown) => emit({ type: "picture", id, shown }));
     this.answer = el("p", { class: "answer", "data-part": "answer" });
     this.detail = el("p", { class: "detail", "data-part": "detail" });
     this.resultButtons = new ButtonRow(emit, "actions");
@@ -356,7 +609,8 @@ class Panel {
       this.ask,
       this.result,
     ]);
-    const body = el("div", { class: "panel-body" }, [this.turns, this.now]);
+    const body = el("div", { class: "panel-body", "data-part": "panel-body" }, [this.turns, this.now]);
+    this.seenParts = new SeenParts(body, this.askButtons.node, seeing, (id, part) => emit({ type: "seen", id, part }));
 
     this.node = el("div", { class: "glass panel", "data-part": "panel" }, [
       head,
@@ -378,6 +632,12 @@ class Panel {
 
   focus(): void {
     this.input.focus();
+  }
+
+  /** Lets go of a question's picture while the panel is not on screen. */
+  dropPreview(): void {
+    this.askPreview.update("", "");
+    this.seenParts.forget();
   }
 
   private updateInput(state: OverlayState): void {
@@ -458,7 +718,44 @@ class Panel {
     }
     setShown(this.ask, text !== "");
     setText(this.question, text);
+    this.updateConfirmParts(state);
     this.askButtons.update(buttons, labels);
+  }
+
+  /** The parts only a question has: who asks, its picture, the text in the area and the assistant's words. */
+  private updateConfirmParts(state: OverlayState): void {
+    const confirm = state.phase === "confirm" ? state.confirm : null;
+    this.questionBlock.labelShown(confirm !== null);
+    setAttr(this.ask, "data-picture", confirm === null || confirm.picture === "none" ? null : confirm.picture);
+    this.askPreview.update(confirmPreview(state), confirm?.id ?? "");
+    setShown(this.pictureMissing, confirm?.picture === "missing");
+    const lines = confirm?.screenText ?? [];
+    const list = this.screenText.body;
+    if (JSON.stringify(lines) !== JSON.stringify([...list.children].map((item) => item.textContent))) {
+      // textContent only: what was read from a window is shown as it is, never taken as markup.
+      list.replaceChildren(
+        ...lines.map((line) => {
+          const item = el("li");
+          item.textContent = line;
+          return item;
+        }),
+      );
+    }
+    setShown(this.screenText.node, lines.length > 0);
+    const target = confirm?.target ?? null;
+    setText(this.target.body, target === null ? "" : `\u201c${target}\u201d`);
+    setShown(this.target.node, target !== null);
+    this.watchSeen(state);
+  }
+
+  /** Once its picture is drawn, watches for the parts of a picture question the person has not yet had in view. */
+  private watchSeen(state: OverlayState): void {
+    const confirm = state.phase === "confirm" ? state.confirm : null;
+    const image = this.askPreview.image;
+    if (confirm === null || confirm.picture !== "shown" || image === null) return this.seenParts.forget();
+    const nodes: Record<AskPart, HTMLElement> = { picture: image, question: this.question, screenText: this.screenText.node };
+    const unseen = partsToSee(confirm).filter((part) => !confirm.seen.includes(part));
+    this.seenParts.watch(confirm.id, unseen.map((part) => [part, nodes[part]]));
   }
 
   private updateResult(state: OverlayState, labels: KeyLabels): void {
@@ -475,7 +772,13 @@ class Panel {
  * Draws the overlay for a state. All behaviour lives in the reducer; this only shows it. `keys` is read on every draw;
  * `voice` says whether speech recognition exists here, and without it the mic is greyed out.
  */
-export function createView(root: HTMLElement, emit: Emit, keys: () => KeyLabels, voice: boolean): Show {
+export function createView(
+  root: HTMLElement,
+  emit: Emit,
+  keys: () => KeyLabels,
+  voice: boolean,
+  seeing: Seeing = PAGE_SEEING,
+): Show {
   let pill: Pill | null = null;
   let panel: Panel | null = null;
   let focused = false;
@@ -484,11 +787,12 @@ export function createView(root: HTMLElement, emit: Emit, keys: () => KeyLabels,
     if (root.dataset["phase"] !== state.phase) root.dataset["phase"] = state.phase;
     if (state.phase === "idle") {
       if (root.firstChild !== null) root.replaceChildren();
+      panel?.dropPreview();
       focused = false;
       return;
     }
     if (state.phase === "prompt" || state.view === "panel") {
-      panel ??= new Panel(emit, voice);
+      panel ??= new Panel(emit, voice, seeing);
       if (root.firstChild !== panel.node) root.replaceChildren(panel.node);
       panel.update(state, keys());
       if (state.focused && !focused) panel.focus();
@@ -496,6 +800,7 @@ export function createView(root: HTMLElement, emit: Emit, keys: () => KeyLabels,
       pill ??= new Pill(emit);
       if (root.firstChild !== pill.node) root.replaceChildren(pill.node);
       pill.update(state, keys());
+      panel?.dropPreview();
     }
     focused = state.focused;
   };

@@ -22,6 +22,7 @@ _REQUIRED: Mapping[str, Mapping[str, tuple]] = {
     "answer": {"task": _STRING, "id": _STRING, "allow": _BOOLEAN},
     "set_mode": {"mode": _STRING},
     "keys_ready": {"task": _STRING},
+    "hands_ready": {"task": _STRING, "agreement": _STRING, "ok": _BOOLEAN},
     "drive": {"task": _STRING, "text": _STRING, "mode": _STRING},
     "step": {"task": _STRING, "id": _STRING, "title": _STRING, "code": _STRING},
     "finish": {"task": _STRING, "summary": _STRING},
@@ -30,6 +31,7 @@ _REQUIRED: Mapping[str, Mapping[str, tuple]] = {
 _OPTIONAL: Mapping[str, Callable[[object], bool]] = {
     "notes": is_app_notes,
     "front_app": lambda value: isinstance(value, str),
+    "ui": lambda value: isinstance(value, list) and all(isinstance(item, str) for item in value),
 }
 
 

@@ -81,6 +81,30 @@ pub fn reply_id(line: &str) -> Option<String> {
     value.get("id")?.as_str().map(str::to_string)
 }
 
+/// A bridge line as remote clients get it: a `confirm` loses its `preview` and `screen_text`, the picture of
+/// the person's window and the text read from it, which only the overlay may show. A line that is not JSON
+/// but names either is not sent at all (`None`): what it holds cannot be told apart. Every other line is
+/// unchanged.
+pub fn for_remote(line: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let Ok(parsed) = serde_json::from_str::<Value>(line) else {
+        let names_the_window = line.contains("\"preview\"") || line.contains("\"screen_text\"");
+        return (!names_the_window).then_some(line.into());
+    };
+    let Value::Object(mut event) = parsed else {
+        return Some(line.into());
+    };
+    if event.get("type").and_then(Value::as_str) != Some("confirm") {
+        return Some(line.into());
+    }
+    // What the question shows of the user's window: its picture and the text read from it.
+    let picture = event.remove("preview").is_some();
+    let words = event.remove("screen_text").is_some();
+    if !picture && !words {
+        return Some(line.into());
+    }
+    Some(Value::Object(event).to_string().into())
+}
+
 const MODES: [&str; 3] = ["act", "dry", "guide"];
 
 pub fn parse_action(line: &str) -> Option<RemoteAction> {
@@ -243,6 +267,14 @@ impl RemoteHub {
         self.port
     }
 
+    /// Sends a line from the bridge to every client as `for_remote` makes it: without what only the overlay
+    /// may show, and not at all when that cannot be taken out.
+    pub fn relay(&self, line: &str) {
+        if let Some(sent) = for_remote(line) {
+            self.broadcast(&sent);
+        }
+    }
+
     /// Sends a line to every client; clients that went away or stopped reading are forgotten.
     pub fn broadcast(&self, line: &str) {
         self.clients
@@ -327,6 +359,118 @@ mod tests {
     use std::time::Duration;
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_confirm_reaches_remote_clients_without_its_picture_and_with_everything_else() {
+        let line = r#"{"dir":"event","type":"confirm","task":"t1","id":"c2","question":"Click inside the area?","allow":"Allow","preview":"data:image/png;base64,iVBORw0KGgo=","screen_text":["Cell 3"],"target":"the lit cell"}"#;
+        let sent: Value = serde_json::from_str(&for_remote(line).unwrap()).unwrap();
+        let mut expected: Value = serde_json::from_str(line).unwrap();
+        expected.as_object_mut().unwrap().remove("preview");
+        expected.as_object_mut().unwrap().remove("screen_text");
+        assert_eq!(sent, expected);
+        assert!(sent.get("preview").is_none() && sent.get("screen_text").is_none());
+        let text = for_remote(line).unwrap();
+        assert!(!text.contains("base64") && !text.contains("Cell 3"));
+        assert_eq!(sent["target"], "the lit cell");
+    }
+
+    #[test]
+    fn every_other_line_reaches_remote_clients_byte_for_byte() {
+        for line in [
+            r#"{"dir":"event","type":"confirm","task":"t1","id":"c1","question":"Send this reply to Mara?","allow":"Send"}"#,
+            r#"{"dir":"event","type":"step","task":"t1","n":1,"title":"Open File menu","dry":false,"preview":"x"}"#,
+            r#"{"dir":"event",  "type":"thinking","task":"t1"}"#,
+            r#"["confirm",{"preview":"x"}]"#,
+            "not json",
+            "",
+        ] {
+            assert_eq!(for_remote(line).as_deref(), Some(line));
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_not_json_but_names_the_picture_or_the_windows_text_is_not_sent() {
+        for line in [
+            r#"{"dir":"event","type":"confirm","task":"t1","id":"c2","preview":"data:image/jpeg;base64,/9j/AAAA"#,
+            r#"{"dir":"event","type":"confirm","preview":"data:image/png;base64,iVBOR",}"#,
+            r#"{"dir":"event","type":"confirm","screen_text":["Cell 3"]"#,
+            r#"garbage "preview" garbage"#,
+        ] {
+            assert!(serde_json::from_str::<Value>(line).is_err(), "{line}");
+            assert_eq!(for_remote(line), None, "{line}");
+        }
+        assert_eq!(for_remote("{broken").as_deref(), Some("{broken"));
+    }
+
+    #[test]
+    fn the_hub_relays_bridge_lines_as_for_remote_makes_them() {
+        let hub = RemoteHub::start("secret".into(), |_, _| {}).unwrap();
+        let (_stream, mut reader) = connect(hub.port(), "secret");
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        let confirm = r#"{"dir":"event","type":"confirm","task":"t1","id":"c2","question":"Click?","allow":"Allow","preview":"data:image/png;base64,iVBORw0KGgo=","screen_text":["Cell 3"],"target":"the lit cell"}"#;
+        hub.relay(confirm);
+        hub.relay(r#"{"dir":"event","type":"confirm","preview":"data:image/png;base64,iVBOR"#);
+        hub.relay(r#"{"dir":"event","type":"thinking","task":"t1"}"#);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), for_remote(confirm).unwrap());
+        assert!(!line.contains("base64") && !line.contains("Cell 3") && line.contains("the lit cell"));
+        // The broken line with a picture never reached the client: the next line is the one after it.
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), r#"{"dir":"event","type":"thinking","task":"t1"}"#);
+    }
+
+    #[test]
+    fn hands_events_reach_remote_clients_unchanged() {
+        for line in [
+            r#"{"dir":"event","type":"hands","task":"t1","state":"busy","agreement":"a1","until_ms":1765900000000}"#,
+            r#"{"dir":"event","type":"hands","task":"t1","state":"free","agreement":"a1"}"#,
+        ] {
+            assert_eq!(for_remote(line).as_deref(), Some(line));
+        }
+    }
+
+    #[test]
+    fn a_remote_client_can_send_only_the_closed_set_of_actions_and_never_hands_or_hands_ready() {
+        let accepted = [
+            r#"{"type":"run_task","text":"x"}"#,
+            r#"{"type":"begin","text":"x","mode":"dry"}"#,
+            r#"{"type":"step","task":"t1","id":"s1","title":"x","code":"print(1)"}"#,
+            r#"{"type":"finish","task":"t1","summary":"ok"}"#,
+            r#"{"type":"stop"}"#,
+            r#"{"type":"set_mode","mode":"guide"}"#,
+            // Extra fields that name the agreement change nothing about what goes out.
+            r#"{"type":"step","task":"t1","id":"s1","title":"x","code":"x","dir":"command","agreement":"a1","ok":true}"#,
+            r#"{"type":"stop","dir":"command","task":"t1","agreement":"a1","ok":true}"#,
+        ];
+        for line in accepted {
+            let action = parse_action(line).unwrap_or_else(|| panic!("refused {line}"));
+            if let Some(request) = action.overlay_request() {
+                let kind = request["type"].as_str().unwrap();
+                assert!(["run_task", "drive", "stop", "set_mode"].contains(&kind), "{line} -> {kind}");
+                assert!(request.get("agreement").is_none() && request.get("ok").is_none(), "{line}");
+            }
+            if let Some(command) = action.bridge_line() {
+                let command: Value = serde_json::from_str(&command).unwrap();
+                let kind = command["type"].as_str().unwrap();
+                assert!(["step", "finish"].contains(&kind), "{line} -> {kind}");
+                assert!(command.get("agreement").is_none() && command.get("ok").is_none(), "{line}");
+            }
+            assert!(action.overlay_request().is_some() != action.bridge_line().is_some(), "{line}");
+        }
+        for line in [
+            r#"{"type":"hands_ready","task":"t1","agreement":"a1","ok":true}"#,
+            r#"{"dir":"command","type":"hands_ready","task":"t1","agreement":"a1","ok":true}"#,
+            r#"{"type":"hands","task":"t1","state":"free","agreement":"a1"}"#,
+            r#"{"dir":"event","type":"hands","task":"t1","state":"busy","agreement":"a1","until_ms":1}"#,
+            r#"{"type":"keys_ready","task":"t1"}"#,
+            r#"{"type":"answer","task":"t1","id":"c1","allow":true}"#,
+        ] {
+            assert_eq!(parse_action(line), None, "{line}");
+        }
+    }
 
     #[test]
     fn reads_a_run_task_with_its_mode() {

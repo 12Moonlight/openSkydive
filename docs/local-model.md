@@ -1,10 +1,12 @@
-# The local model (`locate`)
+# The local model (`locate`, `watch_and_click`)
 
 With `OPENSKYDIVE_AGENT=jiuwen`, the agent can find a described target ("the third star") in an
 app's window with a vision model that runs on this machine: GUI-Actor-2B
 (`microsoft/GUI-Actor-2B-Qwen2-VL`). The bridge offers the `locate` tool only when a backend for
 that model is installed here. Otherwise it offers nothing extra, and the agent works from the
-app's tree as before.
+app's tree as before. Where it can also stop for your mouse and keyboard, the same model drives
+`watch_and_click`, repeated clicking on one control or inside an area you agree to (see
+[below](#watch_and_click-repeated-clicking-off-by-default)); it needs nothing more to download.
 
 The bridge never downloads the model. To use it:
 
@@ -104,12 +106,14 @@ It checks what the agent checks when it starts (a backend, the 11 files with the
 and loads nothing. "locate is offered" means the jiuwen agent (`OPENSKYDIVE_AGENT=jiuwen`) offers the tool;
 otherwise the line gives the reason, the same line the bridge's log has when the agent starts. A file that
 fails its SHA-256 check is only found at the first call, which then answers "not available" with the reason.
+It does not say whether `watch_and_click` is offered: that needs more (see "Turning it on" below), and the
+bridge's log says it when the agent starts.
 
 ## Settings
 
 | Variable | Effect |
 | --- | --- |
-| `OPENSKYDIVE_LOCATE=off` | Never offer `locate`. |
+| `OPENSKYDIVE_LOCATE=off` | Never offer `locate`, nor `watch_and_click`. |
 | `OPENSKYDIVE_LOCATE_BACKEND=mlx\|torch` | Use this backend (default: MLX where it can run, else PyTorch). |
 | `OPENSKYDIVE_LOCATE_WEIGHTS=<folder>` | Read the files from this folder instead of the cache. They must be the pinned ones. |
 | `OPENSKYDIVE_LOCATE_PRELOAD=1` | Load the model in the background when the agent starts. Off by default: the model then loads at the first `locate` call, which takes several seconds. |
@@ -117,7 +121,7 @@ fails its SHA-256 check is only found at the first call, which then answers "not
 | `OPENSKYDIVE_LOCATE_DTYPE=float32\|float16\|bfloat16` | PyTorch only. Default: bfloat16 on CUDA cards that support it, else float16; float16 on MPS; float32 on the CPU. |
 | `OPENSKYDIVE_LOCATE_THREADS=<n>` | PyTorch only: at most this many CPU threads. |
 
-## What `locate` answers
+## What the tools answer
 
 `locate` gives a candidate, not a finding: the model points at what looks most like the
 description even when it is not there, and its score does not tell (on two machines, targets
@@ -144,6 +148,178 @@ local model is still working on an earlier picture that took too long" rather th
 that fails or runs out of time is said ("Not checked: the window could not be read again."), and the answer
 then gives the point as numbers only, without the kept name (`osd_locate_N`): a driver call cut off by its
 limit resets the driver, which drops the names it keeps.
+
+## `watch_and_click`: repeated clicking (off by default)
+
+`watch_and_click` clicks the same kind of target again and again, with the real mouse: a counter's
+button, a Next button that stays put, or a game's lit cell inside an area you agree to. It is the
+only local tool that holds your mouse for a stretch of clicks.
+
+### Turning it on
+
+There is no switch of its own. It comes with `locate`, on the same model and the same files (nothing
+more to download), and is offered when all of these hold:
+
+- `locate` is offered (`OPENSKYDIVE_AGENT=jiuwen`, a backend and the files: sections 1 to 4 above).
+  `OPENSKYDIVE_LOCATE=off` turns both off.
+- The model is not on the CPU: with `OPENSKYDIVE_LOCATE_DEVICE=cpu` it is not offered (a picture is
+  about 2 s old before the model answers).
+- The driver has text recognition: macOS and Windows. Not on Linux.
+- The desktop's idle time can be read, so that it can stop when you use the mouse or keyboard.
+
+Its area mode (`region`) also needs:
+
+- the app in front to be readable (macOS; Windows: the foreground window's process);
+- the pointer and the input by kind to be readable (macOS; Windows: the pointer and the left button);
+- an overlay that shows the question's picture. This app's overlay says so with every task (`ui:
+  ["confirm_picture"]`); a task started without it (`qa/live/bridge_task.py`, an older overlay) gets
+  "Not run: the overlay in use cannot show the area's picture".
+
+The bridge's log says which when the agent starts: "watch_and_click is not offered: …" with the
+reason, or "watch_and_click is offered without `region`: …".
+
+Limits for both modes: `max_seconds` (default 30, at most 120) and `max_clicks` (default 200, at most
+1000), and a `target` of at most 80 characters.
+
+### The two modes
+
+**Control mode (A): one control, in one place.** `watch_and_click(app, target)`. It looks once (the
+window's picture with its text, and the model) and asks you about that control every time it starts,
+even with confirmations off, saying what text is under the point. After your yes it takes the control
+from a new look, and before every click the control must still be the same: in the same place in the
+window, with the same text, the same text beside it, mostly the same window text (numbers aside, so a
+counter may count), and the same look. If anything differs it stops and says what. It does not follow
+a target that moves. Clicks are at least 0.2 s apart, and a picture more than 1 s old when the model
+answers is read again (twice in a row, and it stops).
+
+**Area mode (B): an area you agree to.** `watch_and_click(app, target, region=[x0, y0, x1, y1])`, for a
+target with no text that shows somewhere new each time (a game's lit cell). The area is in the window
+picture's pixels: at least 112 px each way, at most 60% of the window and 90% of its width or height,
+clear of the window's own close, minimize and zoom buttons. It asks you every time it starts, even
+with confirmations off, with a picture of the area (outlined) and the first target (ringed, zoomed
+when small), the text inside the area, and how to stop. Then it clicks, again and again, blocks like
+the first one it found there: the same colour, about the same size, no text on them. Clicks are at
+least 0.1 s apart, and none is sent more than 0.6 s after its picture was asked for.
+
+Every click of either mode goes through the bridge with the agreement: it is not asked about again,
+but Private mode, the mode, a pause and your hands still apply. Its clicks are the agent's own input,
+so they do not pause the run, and it never brings an app to the front itself (the first click does,
+as the question says). The run log keeps the number of clicks, why it stopped and each cycle's times
+(for a picture without a target, a reason code such as `text_on_block`); not the target's words (only
+their length), never the window's text, and never the question's picture.
+
+### How to stop it
+
+| | Control mode | Area mode |
+| --- | --- | --- |
+| Keyboard | Esc Esc, as for any task | **Esc** (one press; the pill says so while it clicks), or any key |
+| Mouse | moving it, or a click | moving it; the wheel, the right or another button, the left button held |
+| Overlay | Stop, Pause (⌘P / Ctrl+P in the panel) | none: the pill cannot be clicked while it lets clicks through |
+| Remote client | stop, or new work | stop, or new work |
+| Another app comes to the front | stops | stops |
+| A new instruction, a pause or a stop | ends the agreement for good | ends the agreement for good |
+| Limits | `max_seconds`, `max_clicks` | the same, and: no target for 3 s or 15 pictures; 3 clicks in a row that changed nothing |
+
+When it stops for your mouse or keyboard, the run pauses, as for any step.
+
+### What is guaranteed
+
+These hold whatever the model answers, because the bridge checks each click itself, reading the app,
+the window and the point from the click's own code:
+
+- **Asked every time it starts**, even with confirmations off. Nothing is read for a click Private mode
+  would refuse. The area mode's question is never asked without its picture, and the overlay offers
+  Allow only once it has shown the whole picture; remote clients get the question without the picture
+  or the window's text. The control mode's question does quote the text recognised under the point and
+  your target as the model was given it (each cut to 80 characters), and remote clients get that
+  question as it is (keys scrubbed, as in everything the bridge sends).
+- **Every click lands where you agreed**: in the control mode, inside the control's box (with 8 px
+  around it) in the window asked about; in the area mode, inside the area (4 px in from its edge) in
+  that window. A click outside, in another window or another app, beyond the number of clicks or past
+  the time limit is not run.
+- **The window's own close, minimize and zoom buttons are never clicked.**
+- **It stops without clicking** when the window's title or size changes (the driver itself refuses a
+  click on a window that changed size), and when another app comes to the front. Where the app in front
+  cannot be read, the control mode stops after its first click and the area mode is not offered.
+- **A pause, a stop or a new instruction ends the agreement**, even one waited out inside a click's
+  check; a later click it would have covered is not run.
+- **Area mode: nothing is clicked until the overlay has stepped aside.** After your yes the bridge tells
+  the app (`hands` busy) and waits up to 1 s for its answer that the bar lets clicks through, holds Esc
+  as the stop key and shows only the pill. No answer, or a no: not one click. On every way it ends the
+  bridge says `hands` free and the bar takes clicks again; the app also puts it back by itself 5 s after
+  the agreement's end (300 s at most, timed on a clock that setting the time does not move), when the
+  bridge exits, and when the task ends, fails, pauses or asks a question. Esc then puts the bar back and
+  tells the bridge to stop from the app itself, without waiting for the overlay's page. A task another agent
+  started over MCP gets no area agreement.
+- **Area mode: at most one click after your input begins.** Your input is told from its own clicks by
+  kind, checked before each look, before the model, before the bridge is asked and just before the
+  click: the pointer by where it is, keys, the wheel and the other buttons by their own idle time
+  (macOS), the left button held down, and the desktop's idle time. Input that begins just after the last
+  check lets that one click go; it stops at the next check. Not covered: see the limits below (a short
+  left click where the pointer already is; on Windows, keys, the wheel and other buttons).
+
+### What is best effort
+
+- **Whether it clicks the thing you mean.** The model gives its best candidate even when the target is
+  not there (see `locate` above); the question says so.
+- **Control mode:** the same control is told by its place, its text, the text beside it, most of the
+  window's text and its look. Rows or dialogs that differ only in their numbers ("Invoice 1043",
+  "Invoice 1044") are not told apart; nor is a control whose text, neighbours, window and look stayed
+  the same while its meaning changed (the click limit bounds that).
+- **Area mode:** each click's block must look like the first one (colour, size, no text), so something
+  else in the area that looks the same may be clicked. It stops when the window around the area changes,
+  something large comes over the area, or new words show in it; a small pop-up inside the area may not be
+  noticed.
+- **Control mode, your input:** only the desktop's idle time is read, so input right next to one of its
+  own clicks is hidden by it. The desktop check allows at most 2 clicks after the first key; a short key
+  tap that falls on one of its clicks can go unnoticed.
+
+### Known limits of `watch_and_click`
+
+- **The half second after your yes**: input there is taken for your answer's own (the release of the
+  click or key that said yes) when only the desktop's idle time shows it. In the control mode that is
+  any input; in the area mode on macOS only a short left click where the pointer already is (the
+  pointer, keys, the wheel, the other buttons and a held left button are read by kind); on Windows also
+  keys, the wheel and the other buttons. Esc stops the area mode whenever it is pressed.
+- **Area mode, small icons**: an icon of a few pixels on a block (under about 1% of it, such as 2x2 px
+  on a 32 px block) leaves it even enough to pass as the agreed kind, and it is clicked.
+- **Area mode, a look-alike that shows only after your yes**: a block of the same colour and size,
+  without text, that appears in the area after the question cannot be told from the target.
+- **A window number passing to another window is not verified**: every look and click names the window
+  asked about by its number and stops when its title or size changed; whether the driver can give that
+  number to another window of the app (after the first closes) has not been checked.
+
+- **Pointer tolerance (area mode) is 0 px until measured on the desktop**: where the driver leaves the
+  pointer after a click is not yet measured, so for now any pointer position other than where the last
+  click left it counts as yours. If the driver moves the pointer by a pixel after a click, the area mode
+  would stop at once, as if you had moved it.
+- **Blind spots (area mode)**: a short left click of yours where the pointer already is, with no movement,
+  followed at once by its own click; and a movement that starts and ends inside one of its own clicks.
+- **Windows gives no idle time by kind of input**: there the area mode reads only the pointer and the left
+  button by kind; keys, the wheel and the other buttons are left to the desktop's idle time, so the
+  "at most one click" bound does not cover them there.
+- **Not verified on a real Windows machine**: the app in front, the input by kind, the overlay stepping
+  aside (Tauri's click-through) and Windows text recognition.
+- **Linux: off**, both modes. No text recognition in the driver, and the area mode's checks for pop-ups
+  over the area are not verified there.
+- **The control mode does not ask the overlay to step aside**; only the area mode does. A click at a
+  point the bar covers would land on the bar, so keep the bar off the control.
+- **The driver's pointer overlay** can cover the area while it clicks, and may slow closely spaced clicks;
+  `qa/local-model/click_bench.py --pointer both` measures the second.
+- **A translucent dimming layer on a dark page** may not change the picture enough to be noticed.
+- **About half a second** from the picture it looks at to the click, in which what happens in the area is
+  not seen.
+- **The overlay stepping aside, and Esc or a moved mouse stopping it, through the real app** are tested
+  offline (bridge, core and overlay); `click_bench.py` answers the overlay's part itself, so they are a
+  separate desktop check with the app.
+
+### Where it is offered
+
+| Platform | Control mode | Area mode |
+| --- | --- | --- |
+| macOS | On | On |
+| Windows | On where the idle time can be read; not yet checked on a Windows machine | Offered where the app in front and the pointer can be read; not yet checked on a Windows machine |
+| Linux | Off: no text recognition | Off |
 
 ## Memory
 
@@ -174,3 +350,4 @@ reason is not tried again until the bridge restarts. The load time is written to
   nor PyTorch on MPS.
 - **Window titles**: a title that contains `onScreen=false` or `Coordinate mapping: stale` makes the picture
   wrongly unusable (cautious: never wrongly usable).
+- **`watch_and_click`**: its own limits are in [its section](#known-limits-of-watch_and_click).

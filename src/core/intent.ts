@@ -1,4 +1,4 @@
-import type { Chosen } from "./overlayState";
+import type { AskPart, Chosen } from "./overlayState";
 import type { Mode } from "./protocol";
 
 /** The Settings panes the overlay opens. */
@@ -17,6 +17,10 @@ export type Intent =
   | { type: "toggleMic" }
   | { type: "setMode"; mode: Mode }
   | { type: "answer"; allow: boolean }
+  /** The panel drew the open question's picture (`shown`), or could not. */
+  | { type: "picture"; id: string; shown: boolean }
+  /** A part of the open question has been wholly within the panel's visible scroll area. */
+  | { type: "seen"; id: string; part: AskPart }
   | { type: "guideNext" }
   /** The settings changed: the view a task goes to, and what the agent may see. */
   | { type: "setPreferences"; chosen: Chosen }
