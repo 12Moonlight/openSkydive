@@ -49,6 +49,23 @@ def test_a_risky_title_in_another_language_asks(title):
 
 
 @pytest.mark.parametrize("title", [
+    "Отправить ответ Маре", "Отправь письмо", "Отправка формы", "ОТПРАВИТЬ", "Удалить старые черновики",
+    "Удаление аккаунта", "Стереть всё", "Убрать файл из списка", "Очистить корзину", "Оплатить заказ",
+    "Оплата картой", "Заплатить сейчас", "Купить в один клик", "Заказать доставку", "Опубликовать пост",
+    # "I am doing it" and "to do it" forms, and the accusative of the nouns
+    "Отправляю ответ Маре", "Отправляем форму", "Отправлять письмо", "Удаляю старые черновики", "Удалять файлы",
+    "Оплачиваю заказ", "Покупаю билет", "Публикую пост", "Публикуем статью", "Подтвердить отправку",
+    "Подтвердить оплату", "Оформить покупку", "Запустить очистку", "Начать публикацию",
+    "Сотри всё", "Убери файл", "Закажи такси", "Опубликуй пост", "Покупка билета", "Публикация поста",
+    "Публиковать пост",
+    # the checkout button's phrase, in any case and with any whitespace between its two words
+    "Оформить заказ", "Оформи заказ", "ОФОРМИТЕ ЗАКАЗ", "Нажать «Оформить заказ»", "Оформить\t заказ",
+])
+def test_a_risky_title_in_russian_asks(title):
+    assert needs_confirmation(title, CLICK_5)
+
+
+@pytest.mark.parametrize("title", [
     "Rellena nombre, fruta y estrella", "Lee el formulario", "按 7", "Press 7",
     # (review 6, item 4) "confirm" said for "check", and words that only look like a risky one
     "Confirm the display shows 84", "結果を確認する", "确认显示 84", "Zahlen eingeben", "删除线",
@@ -57,13 +74,43 @@ def test_an_ordinary_title_does_not(title):
     assert not needs_confirmation(title, CLICK_5)
 
 
+@pytest.mark.parametrize("title", [
+    # words that only begin like a risky one, "перевести" ("transfer" or "translate"), and "confirm" for "check"
+    "Открыть папку Отправленные", "Выбрать отправителя", "Подключиться к удалённому серверу",
+    "Перевести текст на английский", "Открыть раздел Покупки", "Открыть Заказы", "Показать оплаченные счета",
+    "Нажать 7", "Ввести имя", "Подтвердить, что на экране 84",
+    # other words on the same stems: a noun's other cases, an adjective, a participle, the passive
+    "Купон на скидку", "Удалением файлов занимается корзина", "Выбрать покупателя", "Оплачиваемый отпуск",
+    "Письмо отправляется", "Открыть публикации автора", "Список отправок", "Удаляемые файлы",
+    "Выбрать способ оплаты", "Статус отправки", "Включить стерео", "Открыть опубликованные посты",
+    "Список очистных сооружений", "Список сотрудников", "Убранство зала", "Уберечь данные", "Статус очистки",
+    "Пришить заплатку", "Клиент закажет позже",
+    # "оформить" alone, and other forms of the checkout phrase
+    "Оформить документ", "Оформление заказа", "Заказ оформлен", "Оформлен заказ №5", "Оформить заказчика",
+])
+def test_an_ordinary_russian_title_does_not(title):
+    assert not needs_confirmation(title, CLICK_5)
+
+
 def test_typed_text_with_a_confirm_word_does_not_ask():
     assert not needs_confirmation("Type the code", 'app.element(4).type_text("输入确认码 확인")')
+    assert not needs_confirmation("Type the code", 'app.element(4).type_text("Подтвердите код")')
 
 
 def test_the_button_s_own_label_asks_with_a_title_that_names_nothing():
     assert asks(TREE, 5)
     assert not asks(TREE, 6) and not asks(TREE, 4)
+
+
+def test_a_russian_button_s_label_asks_with_a_title_that_names_nothing():
+    tree = ("Tree: full\n0 standard window Форма\n\t4 text field Отправитель\n\t5 button Отправить\n"
+            "\t6 button Удалить\n\t7 button Подтвердить\n\t8 button Отмена\n\t9 button Оформить заказ\n"
+            "\t10 button Оформить документ\n\t11 button Подтверждено\n\t12 text field Оформить заказ\n"
+            "\t13 button Как оформить заказ\n")
+    for number in (5, 6, 7, 9):
+        assert asks(tree, number, "Нажать кнопку"), number
+    for number in (4, 8, 10, 11, 12, 13):
+        assert not asks(tree, number, "Нажать кнопку"), number
 
 
 @pytest.mark.parametrize("tree, number", [
