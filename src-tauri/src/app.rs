@@ -763,12 +763,75 @@ fn build_overlay_windows(app: &AppHandle) -> tauri::Result<()> {
         .visible(false)
         .build()?;
     above_the_dock(&ink);
-    ink.set_ignore_cursor_events(true)?;
-    ink.show()?;
-    // Placed once it is up: at this level, showing it moves it off the top of the screen.
-    cover_screen(&ink);
+    keep_click_through(&ink);
+    follow_compositor(&ink);
+    if see_through(&ink) {
+        show_ink(&ink)?;
+    }
     Ok(())
 }
+
+fn show_ink(ink: &WebviewWindow) -> tauri::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    ink.set_ignore_cursor_events(true)?;
+    ink.show()?;
+    // Shown first on Linux: tao panics on click-through for a window that is not shown yet (tao#1409).
+    #[cfg(target_os = "linux")]
+    ink.set_ignore_cursor_events(true)?;
+    // Placed once it is up: at this level, showing it moves it off the top of the screen.
+    cover_screen(ink);
+    Ok(())
+}
+
+/// Openbox reads a click-through shape only when it changes after the window manager takes the window, which is
+/// after `show` returns, so its frame would catch every click: set the shape again on the resize that follows.
+#[cfg(target_os = "linux")]
+fn keep_click_through(ink: &WebviewWindow) {
+    let again = ink.clone();
+    ink.on_window_event(move |event| {
+        if let tauri::WindowEvent::Resized(_) = event {
+            if again.is_visible().unwrap_or(false) {
+                let _ = again.set_ignore_cursor_events(true);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn keep_click_through(_ink: &WebviewWindow) {}
+
+/// Without a compositor, X draws the see-through ink as a black screen over everything, so it stays hidden there.
+#[cfg(target_os = "linux")]
+fn see_through(ink: &WebviewWindow) -> bool {
+    use gtk::prelude::WidgetExt;
+    ink.gtk_window()
+        .is_ok_and(|window| window.screen().is_some_and(|screen| screen.is_composited()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn see_through(_ink: &WebviewWindow) -> bool {
+    true
+}
+
+/// The compositor can stop or start while the app runs: the ink hides with it and comes back with it.
+#[cfg(target_os = "linux")]
+fn follow_compositor(ink: &WebviewWindow) {
+    use gtk::prelude::WidgetExt;
+    let Some(screen) = ink.gtk_window().ok().and_then(|window| window.screen()) else {
+        return;
+    };
+    let ink = ink.clone();
+    screen.connect_composited_changed(move |screen| {
+        if screen.is_composited() {
+            let _ = show_ink(&ink);
+        } else {
+            let _ = ink.hide();
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn follow_compositor(_ink: &WebviewWindow) {}
 
 /// macOS window levels: the Dock draws at 20, so the ink must sit higher to mark a Dock icon.
 const DOCK_LEVEL: isize = 20;
