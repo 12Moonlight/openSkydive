@@ -32,7 +32,7 @@ def cell_middle(c, r):
     return REGION[0] + c * 40 + 20, REGION[1] + r * 40 + 20
 
 
-def board(lit=None, title="Board", dialog=False, cover=False, size=SIZE, side=32, striped=False, lines=(),
+def board(lit=None, title="Board", app="Board", dialog=False, cover=False, size=SIZE, side=32, striped=False, lines=(),
           colour=BLUE):
     """``side``: the lit block's side, centred in its cell; ``striped``: white lines inside the lit block;
     ``lines``: text lines (text, x, y) the text recognition reports there, in the window picture's px."""
@@ -57,7 +57,7 @@ def board(lit=None, title="Board", dialog=False, cover=False, size=SIZE, side=32
         draw.rectangle((120, 150, 400, 380), fill=(255, 255, 255))
     out = BytesIO()
     image.save(out, format="PNG")
-    frame = Frame(out.getvalue(), image.width, image.height, 0.0, caption=f'Window 0: "{title}", App: Board',
+    frame = Frame(out.getvalue(), image.width, image.height, 0.0, caption=f'Window 0: "{title}"' + (f", App: {app}" if app else ""),
                   margins=RULERS)
     elements = [[text, (x - 20) * 2, (y - 6) * 2, 40 * 2, 12 * 2] for text, x, y in lines]
     return frame, {"elements": elements, "source": [width * 2, height * 2]}
@@ -571,6 +571,27 @@ def test_the_question_warns_of_words_in_the_area_without_quoting_them_and_not_of
     assert "Buy a life" not in words and "Lives left" not in words and "1250" not in words
     one = question([("Game over", 300, 410)])
     assert "(1 line that is more than numbers" in one and "Game over" not in one
+
+
+def test_the_question_names_the_app_by_the_drivers_name_never_by_the_bare_reference():
+    for ref in (0, 7):
+        desk = Desk([{"lit": (2, 3), "app": "Board Game"}], answer="Not run: the user chose Skip.")
+        asyncio.run(loop(desk)({"app": ref, "target": "the lit cell", "max_seconds": 30, "max_clicks": 20,
+                                "region": REGION}))
+        question = asked_about(desk)[0][0]
+        assert question.startswith("Click in Board Game, again and again,"), question
+        assert f"Click in {ref}," not in question
+
+
+def test_without_the_drivers_app_name_the_question_says_this_window_and_never_its_title():
+    # The title is window text the page controls; the question reaches remote clients, window text never does.
+    desk = Desk([{"lit": (2, 3), "app": None, "title": "Score board token ab12cd34"}],
+                answer="Not run: the user chose Skip.")
+    asyncio.run(loop(desk)({"app": 0, "target": "the lit cell", "max_seconds": 30, "max_clicks": 20,
+                            "region": REGION}))
+    question = asked_about(desk)[0][0]
+    assert question.startswith("Click in this window, again and again,"), question
+    assert "Score board" not in question and "ab12cd34" not in question and "Click in 0," not in question
 
 
 def test_a_key_on_screen_never_reaches_the_question():
