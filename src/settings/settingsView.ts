@@ -235,6 +235,46 @@ export async function createSettingsView(root: HTMLElement, api: SettingsApi, in
     return line;
   };
 
+  /** The Start at login switch. The system's login item is its only state, so it asks the system each time it is drawn. */
+  const startAtLoginRow = async (where: HTMLElement): Promise<HTMLElement> => {
+    const label = "Start at login";
+    const row = el("div", { "data-part": "start-at-login" });
+    /** Draws what the system says and returns it, or null when the system cannot be read. */
+    const fill = async (): Promise<boolean | null> => {
+      let on: boolean;
+      try {
+        on = await api.startAtLogin();
+      } catch (error) {
+        row.replaceChildren(unavailableToggle(label, `Not available: ${messageOf(error)}`));
+        return null;
+      }
+      const input = el("input", { type: "checkbox" });
+      input.checked = on;
+      input.addEventListener("change", async () => {
+        where.querySelector("[role=alert]")?.remove();
+        const asked = input.checked;
+        // Locked until fill() draws a fresh switch, so a second change cannot be compared with the first one's answer.
+        input.disabled = true;
+        try {
+          await api.setStartAtLogin(asked);
+        } catch (error) {
+          where.append(alert(messageOf(error)));
+          await fill();
+          return;
+        }
+        // The system can accept a change and keep the item as it was, for example one it cannot remove.
+        const now = await fill();
+        if (now !== null && now !== asked) {
+          where.append(alert(`The system did not change Start at login. It is still ${now ? "on" : "off"}.`));
+        }
+      });
+      row.replaceChildren(field(label, input, "Opens openSkydive when you sign in. The microphone stays off and no task starts."));
+      return on;
+    };
+    await fill();
+    return row;
+  };
+
   const panes: Record<Pane, (into: HTMLElement) => Promise<void>> = {
     async models(into) {
       const input = el("input", { type: "text", spellcheck: "false" });
@@ -284,6 +324,7 @@ export async function createSettingsView(root: HTMLElement, api: SettingsApi, in
       }
       const micLabel = "Microphone on when the bar opens";
       into.append(voice ? toggle(micLabel, "micOn", "You can always type instead.", into) : unavailableToggle(micLabel, voiceUnavailable));
+      into.append(await startAtLoginRow(into));
     },
     async shortcuts(into) {
       const bindings = (await api.bindings()) as Bindings;

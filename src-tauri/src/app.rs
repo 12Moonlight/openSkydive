@@ -30,6 +30,7 @@ use crate::layout::{
     Spot,
 };
 use crate::login_env;
+use crate::login_item;
 use crate::notes::{self, AppNotes, NotesFile};
 use crate::permissions::{self, Permissions};
 use crate::remote::{self, RemoteAction, RemoteHub, Reply};
@@ -694,6 +695,22 @@ async fn local_model_status(app: AppHandle) -> serde_json::Value {
             serde_json::json!({ "status": "warn", "text": format!("Fast local model: not checked ({error})"), "fix": null })
         }
     }
+}
+
+/// Whether the system has openSkydive's login item switched on. The system is the only place that holds it.
+#[tauri::command]
+fn start_at_login(app: AppHandle) -> Result<bool, String> {
+    login_item::for_app(&app)?
+        .is_enabled()
+        .map_err(|error| error.to_string())
+}
+
+/// Adds or removes openSkydive's login item. The item passes no argument: a start at login is an ordinary start.
+#[tauri::command]
+fn set_start_at_login(app: AppHandle, on: bool) -> Result<(), String> {
+    let item = login_item::for_app(&app)?;
+    let done = if on { item.enable() } else { item.disable() };
+    done.map_err(|error| error.to_string())
 }
 
 /// Async: listing starts the helper, which takes a moment.
@@ -1487,6 +1504,8 @@ pub fn run() {
             permission_status,
             list_running_apps,
             local_model_status,
+            start_at_login,
+            set_start_at_login,
             open_permission_guide,
             reset_permission,
             close_welcome,
