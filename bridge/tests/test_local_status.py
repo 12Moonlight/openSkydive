@@ -1,3 +1,5 @@
+import pytest
+
 from openskydive_bridge import local_status
 from openskydive_bridge.local_status import status, stream_effect, watch_unavailable, without_paths
 from openskydive_bridge.locate_model import Unavailable
@@ -45,7 +47,7 @@ def test_without_the_screen_stream_windows_reads_every_cycle_and_linux_has_no_ar
     assert found["watch_and_click"] is True
     assert found["stream"] == (r"the area mode reads the window every cycle, more slowly: "
                                r"the screen stream helper is not built (~\osk\screen-stream-win\helper.exe)")
-    assert stream_effect("linux", "no X11").startswith("the area mode (region) is not offered: ")
+    assert stream_effect("linux", "no X11").startswith("the area mode (region) does not run: ")
 
 
 def test_linux_without_text_recognition_offers_locate_only(monkeypatch) -> None:
@@ -69,6 +71,45 @@ def test_a_users_folder_becomes_home_whatever_its_spaces_and_slashes() -> None:
     assert without_paths("(/Users/someone)", nowhere) == "(~)"
     assert without_paths(r"in D:\Data\me\x and E:\data\me\y", r"D:\Data\me") == r"in ~\x and …\y"
     assert without_paths("in /srv/me/x", "/srv/me") == "in ~/x"
+
+
+def test_a_users_folder_with_a_comma_an_apostrophe_or_brackets_in_its_name_is_left_out_whole() -> None:
+    nowhere = "/nobody"
+    assert without_paths("/Users/o'brien/x/model.bin missing", nowhere) == "~/x/model.bin missing"
+    assert without_paths("in /home/smith, john/.cache/x now", nowhere) == "in ~/.cache/x now"
+    assert without_paths(r"in C:\Users\Ann (Work)\x\m.bin now", nowhere) == r"in ~\x\m.bin now"
+    # With no slash after it, the name runs to a bracket, a semicolon or the line's end: the rest may go with it.
+    assert without_paths("in /home/o'brien now", nowhere) == "in ~"
+    assert without_paths("in /Users/a,b now", nowhere) == "in ~"
+    assert without_paths("in /Users/Ann Smith now", nowhere) == "in ~"
+    assert without_paths(r"in C:\Users\Ann Smith now", nowhere) == "in ~"
+    assert without_paths("see /home/Mary Jo Lee.", nowhere) == "see ~."
+    assert without_paths("(/Users/someone), then", nowhere) == "(~), then"
+
+
+@pytest.mark.parametrize("said, left", [
+    ("open file:///Users/alice/Documents/secret.txt now", "open file://~/Documents/secret.txt now"),
+    ("open file:///home/alice/doc.txt now", "open file://~/doc.txt now"),
+    ("cfg:/Users/alice/x", "cfg:~/x"),
+    ("cc -I/home/alice/include x", "cc -I~/include x"),
+    ("at ~/Users/alice/x", "at ~~/x"),
+])
+def test_a_users_folder_after_a_scheme_with_no_host_a_colon_or_a_flag_is_still_left_out(said, left) -> None:
+    for home in ("/Users/alice", "/nobody"):
+        assert without_paths(said, home) == left
+        assert "alice" not in without_paths(said, home)
+
+
+@pytest.mark.parametrize("said", [
+    "see https://h/x,/home/alice/secret now", r"see https://h/x;C:\Users\alice\secret now",
+    "see https://h/x(/home/alice/secret) now", "see https://h/x|/home/alice/s now",
+    "open file://localhost/Users/alice/secret.txt", "open file://host/home/alice/secret.txt", "C://Users/alice/x",
+    "see https://example.com/home/alice/page now", "a https://a/b /home/alice/c https://d/e /Users/alice/f",
+])
+def test_a_users_folder_next_to_or_inside_a_url_is_left_out_too(said) -> None:
+    # A URL's own "/home/…" or "/Users/…" goes as well: the URL is harder to read, and no name gets through.
+    for home in ("/Users/alice", "/nobody"):
+        assert "alice" not in without_paths(said, home), said
 
 
 def test_other_folders_keep_their_last_part_and_urls_stay() -> None:

@@ -1234,10 +1234,25 @@ def _tries(record: dict) -> str:
     return _no_paths(f"{last}; the first try: {first}" if first and first != last else str(last))
 
 
+# A user's own folder, on any machine. The name is everything up to the next slash (commas, apostrophes, brackets
+# and spaces too); with no slash after it, up to a bracket, a semicolon, a double quote or the line's end (spaces,
+# commas and apostrophes too: "Ann Smith", "smith, john", "o'brien"), less closing punctuation and spaces. The rest
+# of the sentence may go with it, never a part of the name. Wherever it starts: after a flag ("-L/home/x"), a colon
+# or a URL's "//" too.
+USER_FOLDER = re.compile(r"(?i)(?:\b[a-z]:[\\/]Users|/Users|/home)[\\/]"
+                         r"""(?:[^\\/\n]+(?=[\\/])|[^\\/\n;()"]*[^\\/\s;()"\]',.:!?])""")
+# A Windows path (a drive or a UNC share): its folders may hold spaces, its last part ends at a space.
+_WINDOWS_PATH = r"(?:\b[A-Za-z]:[\\/]|\\\\)(?:[^\\/\n;,()'\"\[\]]+[\\/])*[^\\/\s;,()'\"\[\]]*"
+
+
 def _no_paths(text: str) -> str:
-    """``text`` with every absolute path left out (the helper's, from ``offered`` or an OSError's words)."""
-    text = re.sub(r"\s*[\(\[]\s*'?(?:/|~/)[^)\]]*[\)\]]", "", text)  # "(/usr/lib/...)", "[helper /x, exit 1]"
-    return re.sub(r"(?<![\w.~/-])'?(?:/|~/)[^\s'\",;)\]]+'?", "a file", text)
+    """``text`` with every absolute path left out (the helper's, from ``offered`` or an OSError's words), on any
+    system. A part of a URL that looks like a path goes too: a URL made harder to read, never a name let through."""
+    text = USER_FOLDER.sub("~", text)  # first: a name is never cut in two by the rules below
+    # "(/usr/lib/...)", "[helper /x, exit 1]", "(C:\\...)", "(~/...)"
+    text = re.sub(r"\s*[\(\[]\s*'?(?:/|~[\\/]|[A-Za-z]:[\\/]|\\\\)[^)\]]*[\)\]]", "", text)
+    text = re.sub(rf"'?{_WINDOWS_PATH}'?", "a file", text)
+    return re.sub(r"(?<![\w.~/\\-])'?(?:/|~[\\/])[^\s'\",;)\]]+'?", "a file", text)
 
 
 def _window_part(looked: Look) -> tuple[tuple[int, int], Any]:
