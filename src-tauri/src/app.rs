@@ -1246,6 +1246,7 @@ pub fn run() {
             std::thread::spawn(move || queue.iter().for_each(|line| worker.send(&line)));
             let spot_file = SpotFile::new(config.join("bar-spot.json"));
             let (nudge, nudges) = mpsc::channel::<()>();
+            app.manage(crate::voice::Voice::default());
             app.manage(Core {
                 agent,
                 commands: Mutex::new(commands),
@@ -1331,6 +1332,9 @@ pub fn run() {
             open_settings,
             update_status,
             open_update,
+            crate::voice::voice_status,
+            crate::voice::voice_start,
+            crate::voice::voice_stop,
         ])
         .run(context)
         .expect("openSkydive failed to start");
