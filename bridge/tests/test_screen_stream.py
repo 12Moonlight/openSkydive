@@ -429,6 +429,206 @@ def test_no_confirmation_before_the_first_callback(helper):
         assert s.confirmed() is None and s.latest() is None
 
 
+# -- windows over the area (cover) ----------------------------------------------------------
+
+
+def test_the_helper_publishes_the_windows_over_the_area(helper):
+    with stream(helper, window_id=5, cover_area=(100.0, 200.0, 4.0, 2.0), cover_own="dev.own") as s:
+        s.wait_newer(0, timeout=5)
+        latest = s.cover()
+        assert latest.state == ss.COVER_CLEAR and latest.why() is None and 0 <= (ss.now_ns() - latest.ns) / 1e9 < 1
+    with stream(helper, "--cover-script", "2,3", window_id=5, cover_area=(100.0, 200.0, 4.0, 2.0)) as s:
+        s.wait_newer(0, timeout=5)
+        latest = s.cover()
+        assert latest.state == ss.COVER_COVERED and (latest.count, latest.window, latest.pid) == (3, 900, 901)
+        assert latest.why() == "another window is over the area (window 900 of process 901 and 2 more)"
+    with stream(helper, window_id=5) as s:
+        s.wait_newer(0, timeout=5)
+        assert s.cover() is None  # not asked to publish it
+
+
+def test_a_cover_area_is_passed_to_the_helper_and_wants_the_window_it_is_in(helper):
+    s = stream(helper, window_id=5, cover_area=(1, 2, 3, 4), cover_own="dev.own", cover_pass=("ring", "ink"))
+    assert s._args[s._args.index("--cover-area") + 1] == "1.0,2.0,3.0,4.0"
+    assert [s._args[i + 1] for i, a in enumerate(s._args) if a == "--cover-pass"] == ["ring", "ink"]
+    assert s._args[s._args.index("--cover-own") + 1] == "dev.own"
+    with pytest.raises(ValueError):
+        stream(helper, cover_area=(1, 2, 3, 4))
+
+
+def test_what_each_cover_state_says():
+    assert ss.Cover(ss.COVER_CLEAR, 0).why() is None
+    assert ss.Cover(ss.COVER_COVERED, 0, 1, 7, 8).why() == "another window is over the area (window 7 of process 8)"
+    assert ss.Cover(ss.COVER_OFF_DISPLAY, 0).why() == "the area is not all on one display"
+    assert "not on screen" in ss.Cover(ss.COVER_NO_WINDOW, 0).why()
+    assert "unknown cover state 9" in ss.Cover(9, 0).why()  # never taken for "nothing over it"
+
+
+def test_a_one_shot_cover_read_and_its_failures(monkeypatch):
+    asked = []
+
+    def answer(said):
+        def run(flags, helper, timeout):
+            asked.append((flags, timeout))
+            if isinstance(said, Exception):
+                raise said
+            return said
+        return run
+
+    monkeypatch.setattr(ss, "_list", answer({"state": 2, "count": 1, "window": 7, "pid": 8, "over": []}))
+    got = ss.read_cover(42, (1, 2, 3, 4), "dev.own", timeout=0.5)
+    assert (got.state, got.count, got.window, got.pid) == (2, 1, 7, 8) and got.ns <= ss.now_ns()
+    assert asked[-1] == (["--list-cover", "42", "--cover-area", "1.0,2.0,3.0,4.0", "--cover-own", "dev.own"], 0.5)
+    ss.read_cover(42, (1, 2, 3, 4), "dev.own", passes=("ring",))
+    assert asked[-1][0][-2:] == ["--cover-pass", "ring"]
+    for said in ({"state": 1}, ["x"], subprocess.CalledProcessError(5, "helper")):
+        monkeypatch.setattr(ss, "_list", answer(said))
+        with pytest.raises(ss.ScreenStreamError):
+            ss.read_cover(42, (1, 2, 3, 4))
+    monkeypatch.setattr(ss, "_list", answer(subprocess.TimeoutExpired("helper", 0.5)))
+    with pytest.raises(subprocess.TimeoutExpired):  # the caller's timeout: area_stream takes it for "cannot tell"
+        ss.read_cover(42, (1, 2, 3, 4))
+
+
+@pytest.mark.skipif(ss.offered() is not None, reason="the macOS helper is not built here")
+def test_the_real_helper_reads_the_windows_over_an_area():
+    """The Swift helper on this Mac: an area on no display is said so, by the stream and by the one-shot read alike;
+    the one-shot read of a real window's own area names only windows that overlap it (no Screen Recording needed)."""
+    windows = [w for w in ss.list_windows() if w["layer"] == 0 and w["width"] > 50 and w["height"] > 50]
+    if not windows:
+        pytest.skip("no normal window on screen")
+    target = windows[-1]  # the back-most: whatever is over it is named
+    nowhere = (-100000.0, -100000.0, 10.0, 10.0)
+    with ss.ScreenStream(region=(10, 20, 32, 16), window_id=target["id"], synthetic=(64, 32), fps=60,
+                         cover_area=nowhere) as s:
+        s.wait_newer(0, timeout=5)
+        assert s.cover().state == ss.COVER_OFF_DISPLAY
+    assert ss.read_cover(target["id"], nowhere).state == ss.COVER_OFF_DISPLAY
+    own = (target["x"], target["y"], target["width"], target["height"])
+    got = ss.read_cover(target["id"], own)
+    assert got.state in (ss.COVER_CLEAR, ss.COVER_COVERED, ss.COVER_OFF_DISPLAY)
+    if got.state == ss.COVER_COVERED:
+        over = next(w for w in ss.list_windows() if w["id"] == got.window)
+        assert over["x"] < own[0] + own[2] and own[0] < over["x"] + over["width"]
+        assert over["y"] < own[1] + own[3] and own[1] < over["y"] + over["height"]
+
+
+def test_a_torn_cover_read_is_retried_and_one_that_never_settles_is_an_error():
+    """The helper's sequence lock: odd while it writes. A read that never sees it even and unchanged raises, which
+    area_stream takes for "no read" (it asks the system), never for a state."""
+    s = ss.ScreenStream.__new__(ss.ScreenStream)
+    s._closed_reason = None
+    s._mm = bytearray(ss.SLOT_TABLE)
+    ss._COVER.pack_into(s._mm, ss._COVER_AT, 3, ss.COVER_CLEAR, 5, 0, 0, 0)  # odd: being written
+    with pytest.raises(ss.ScreenStreamError):
+        s.cover()
+    ss._COVER.pack_into(s._mm, ss._COVER_AT, 4, ss.COVER_COVERED, 5, 1, 7, 8)
+    assert s.cover() == ss.Cover(ss.COVER_COVERED, 5, 1, 7, 8)
+    ss._COVER.pack_into(s._mm, ss._COVER_AT, 0, 0, 0, 0, 0, 0)
+    assert s.cover() is None  # never written
+
+
+def test_the_stand_in_publishes_a_window_that_is_not_on_screen(helper):
+    from openskydive_bridge.area_stream import CoveredWindowStream
+
+    with stream(helper, "--cover-script", "4,0", window_id=5, cover_area=(1, 2, 3, 4)) as s:
+        s.wait_newer(0, timeout=5)
+        assert s.cover().state == ss.COVER_NO_WINDOW
+        assert CoveredWindowStream(s, (8, 4), ask_cover=lambda: pytest.fail("asked")).cover()[0] is False
+
+
+def cover_test(tmp_path, desktop, *passes):
+    import json
+
+    path = tmp_path / "desktop.json"
+    path.write_text(json.dumps(desktop))
+    flags = [f for title in passes for f in ("--cover-pass", title)]
+    out = subprocess.run([str(ss.helper_path()), "--cover-test", str(path), *flags], check=True, capture_output=True,
+                         timeout=10)
+    return json.loads(out.stdout)
+
+
+@pytest.mark.skipif(ss.offered() is not None, reason="the macOS helper is not built here")
+def test_the_real_helpers_cover_rules_on_made_up_desktops(tmp_path):
+    """coverIn, the Swift rule itself: only openSkydive's click-through overlays (its own windows with a --cover-pass
+    title) are left out; overlap in negative and second-display coordinates; a window whose bounds cannot be read
+    counts; an area across two displays, and a window not on screen, are never "nothing over it"."""
+    main, left = [0, 0, 1710, 1107], [-1920, -200, 1920, 1080]
+    area = [100, 100, 200, 200]
+
+    def win(id, bounds, own=False, name=""):
+        return {"id": id, "pid": 50 + id, "bounds": bounds, "own": own, "name": name}
+
+    def run(windows, area=area, on_screen=True, displays=(main, left)):
+        return cover_test(tmp_path, {"area": area, "on_screen": on_screen, "displays": list(displays),
+                                     "windows": windows}, "openSkydive ring", "openSkydive ink")
+
+    ring = win(1, [0, 0, 1710, 6], own=True, name="openSkydive ring")
+    ink = win(2, [0, 0, 1710, 1107], own=True, name="openSkydive ink")
+    assert run([ring, ink])["state"] == ss.COVER_CLEAR  # click-through overlays over the area: left out
+    bar = win(3, [150, 150, 300, 40], own=True, name="openSkydive")
+    got = run([ring, ink, bar])
+    assert (got["state"], got["count"], got["window"]) == (ss.COVER_COVERED, 1, 3)  # its own clickable bar counts
+    assert run([win(4, [150, 150, 10, 10], name="openSkydive ring")])["state"] == ss.COVER_COVERED  # another app's
+    assert run([win(5, [0, 0, 100, 100]), win(6, [300, 300, 50, 50])])["state"] == ss.COVER_CLEAR  # edges touch only
+    assert run([win(7, [299.5, 299.5, 10, 10])])["state"] == ss.COVER_COVERED  # half a point is over it
+    assert run([win(8, None)])["state"] == ss.COVER_COVERED  # bounds unknown: counts
+    on_left = [-800, -100, 200, 200]
+    assert run([win(9, [-700, -50, 50, 50])], area=on_left)["window"] == 9  # negative coordinates
+    assert run([win(10, [-900, -150, 50, 40])], area=on_left)["state"] == ss.COVER_CLEAR
+    assert run([], area=[-100, 100, 200, 200])["state"] == ss.COVER_OFF_DISPLAY  # across two displays
+    assert run([], area=[1600, 100, 200, 200], displays=(main,))["state"] == ss.COVER_OFF_DISPLAY  # partly off
+    assert run([], on_screen=False)["state"] == ss.COVER_NO_WINDOW
+    assert run([win(11, [150, 150, 10, 10])], on_screen=False)["state"] == ss.COVER_NO_WINDOW
+
+
+@pytest.mark.skipif(ss.offered() is not None, reason="the macOS helper is not built here")
+def test_only_the_window_servers_window_at_the_cursor_level_is_left_out_as_the_pointer(tmp_path):
+    """The mouse pointer is a window of WindowServer at the cursor level; it takes no clicks and sits over the area
+    whenever the person leaves the pointer there (seen on the desktop: the loop stopped before its first click). It is
+    left out only when both hold, as read: the layer is the cursor level and the owner is WindowServer. Not by its
+    name or id: a window named "Cursor" or numbered 4 that is not both still counts, and so does one whose layer
+    could not be read."""
+    area = [100, 100, 200, 200]
+
+    def win(id, layer=None, server=False, name="", bounds=(150, 150, 28, 40)):
+        w = {"id": id, "pid": 167 if server else 900 + id, "bounds": list(bounds), "name": name,
+             "window_server": server}
+        if layer is not None:
+            w["layer"] = layer
+        return w
+
+    def run(*windows):
+        return cover_test(tmp_path, {"area": area, "on_screen": True, "displays": [[0, 0, 1710, 1107]],
+                                     "windows": list(windows)})
+
+    pointer = win(4, layer="cursor", server=True, name="Cursor")
+    assert run(pointer)["state"] == ss.COVER_CLEAR
+    assert run(win(5, layer="cursor", server=True))["state"] == ss.COVER_CLEAR  # no name read: the rule is the same
+    got = run(pointer, win(6, layer="cursor", server=False, name="Cursor"))  # same level, another owner: counts
+    assert (got["state"], got["count"], got["window"]) == (ss.COVER_COVERED, 1, 6)
+    assert run(win(4, layer=25, server=True, name="Cursor"))["state"] == ss.COVER_COVERED  # WindowServer, other level
+    assert run(win(4, layer=None, server=True, name="Cursor"))["state"] == ss.COVER_COVERED  # layer unread
+    assert run(win(4, layer=0, server=False, name="Cursor"))["state"] == ss.COVER_COVERED  # a name is not enough
+    got = run(pointer, win(7, layer=0, bounds=(200, 200, 50, 50)))  # the pointer over a real window: that one counts
+    assert (got["state"], got["window"]) == (ss.COVER_COVERED, 7)
+
+
+@pytest.mark.skipif(ss.offered() is not None, reason="the macOS helper is not built here")
+def test_the_real_helper_refuses_an_area_that_is_not_four_finite_numbers():
+    for bad in ("1,2,3", "nan,1,2,3", "1,2,inf,4", "1,,2,3", "1,2,3,4,5", "a,1,2,3", "1,2,0,4"):
+        out = subprocess.run([str(ss.helper_path()), "--list-cover", "1", "--cover-area", bad], capture_output=True,
+                             timeout=10)
+        assert out.returncode == 2 and b"four finite numbers" in out.stderr, bad
+
+
+@pytest.mark.skipif(ss.offered() is not None, reason="the macOS helper is not built here")
+def test_the_real_helper_says_a_missing_window_is_not_on_screen():
+    """For a window that is not there the system lists every on-screen window as "in front" of it (seen on the
+    desktop): the helper says the window is not on screen rather than count them, or worse, none."""
+    assert ss.read_cover(4_000_000_000, (100.0, 100.0, 50.0, 50.0)).state == ss.COVER_NO_WINDOW
+
+
 # -- where the helper is found ---------------------------------------------------------------
 
 

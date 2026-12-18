@@ -134,21 +134,153 @@ class Module:
         return Stream([])
 
 
-def test_the_stream_is_started_on_the_windows_place_at_the_drivers_scale_or_not_at_all(monkeypatch):
+def test_the_stream_is_started_on_the_window_at_the_drivers_scale_with_its_area_watched_or_not_at_all(monkeypatch):
+    own = "dev.thinkflowlab.openskydive"
     monkeypatch.setattr(area_stream.sys, "platform", "darwin")  # Linux takes the window by itself (``MODES``)
     module = Module([window()])
-    opened = open_window_stream('Window 0: "Board", App: Board', "Board", (600, 500), module=module)
-    assert isinstance(opened, WindowStream) and area_stream.MODE == "region"
-    assert module.started == [{"region": (10, 20, 600, 500), "window_id": 1, "scale": 1.0, "front_own": "dev.thinkflowlab.openskydive"}]
-    module = Module([window()])
-    open_window_stream('Window 0: "Board", App: Board', "Board", (600, 500), module=module, mode="window")
-    assert module.started == [{"region": None, "window_id": 1, "scale": 1.0, "front_own": "dev.thinkflowlab.openskydive"}]  # its own pixels
     caption = 'Window 0: "Board", App: Board'
+    opened = open_window_stream(caption, "Board", (600, 500), (100, 50, 300, 250), module=module)
+    assert isinstance(opened, area_stream.CoveredWindowStream) and area_stream.MODE == "window"
+    # its own pixels; the area in screen points, for the windows over it
+    assert module.started == [{"region": None, "window_id": 1, "scale": 1.0, "front_own": own,
+                               "cover_area": (110, 70, 200, 200), "cover_own": own,
+                               "cover_pass": ("openSkydive ring", "openSkydive ink")}]
+    module = Module([window()])
+    open_window_stream(caption, "Board", (600, 500), module=module, mode="region")
+    assert module.started == [{"region": (10, 20, 600, 500), "window_id": 1, "scale": 1.0, "front_own": own,
+                               "cover_area": (10.0, 20.0, 600.0, 500.0), "cover_own": own,
+                               "cover_pass": ("openSkydive ring", "openSkydive ink")}]  # no area: the window
     assert open_window_stream(caption, "Board", (600, 500), module=Module([], offered="not macOS")) == "not macOS"
     assert "no on-screen window" in open_window_stream(caption, "Board", (600, 500), module=Module([]))
     assert "does not name its app" in open_window_stream("Window 0", "Board", (600, 500), module=Module([window()]))
     refused = open_window_stream(caption, "Board", (600, 500), module=Module([window()], fail="no Screen Recording"))
     assert refused.startswith("the screen stream could not start") and "Screen Recording" in refused
+
+
+def test_only_macos_gets_a_stream_that_says_what_is_over_the_area(monkeypatch):
+    """darwin: always a CoveredWindowStream (``cover``), its helper asked to read the windows over the area. Linux and
+    Windows: a plain WindowStream with no ``cover`` and no cover option to their helpers, so ``watch_area`` asks them
+    nothing, as before this change."""
+    caption = 'Window 0: "Board", App: Board'
+    monkeypatch.setattr(area_stream, "x11_title", lambda window_id: None)  # no X server here
+    for system in ("darwin", "linux", "win32"):
+        monkeypatch.setattr(area_stream.sys, "platform", system)
+        for area in ((100, 50, 300, 250), None):
+            module = Module([window()])
+            opened = open_window_stream(caption, "Board", (600, 500), area, module=module, system=system)
+            assert isinstance(opened, WindowStream), (system, opened)
+            options = module.started[-1]
+            if system == "darwin":
+                assert type(opened) is area_stream.CoveredWindowStream and callable(opened.cover)
+                assert {"cover_area", "cover_own", "cover_pass"} <= set(options)
+            else:
+                assert type(opened) is WindowStream and not hasattr(opened, "cover"), system
+                assert not any(key.startswith("cover") for key in options), (system, options)
+
+
+def test_the_area_is_watched_in_screen_points_at_the_drivers_scale():
+    from openskydive_bridge.area_stream import cover_area
+
+    assert cover_area(window(), 1.0, (100, 50, 300, 250)) == (110, 70, 200, 200)
+    big = window(width=3000, height=2000)  # the driver's picture at half its points
+    assert cover_area(big, 0.5, (100, 50, 300, 250)) == (210, 120, 400, 400)
+    assert cover_area(big, 0.5, None) == (10.0, 20.0, 3000.0, 2000.0)
+
+
+def test_with_a_stale_cover_read_the_system_is_asked_with_cover_wait(monkeypatch):
+    from openskydive_bridge.area_stream import COVER_WAIT
+
+    monkeypatch.setattr(area_stream.sys, "platform", "darwin")  # the cover read is macOS's only
+
+    asked = []
+    module = Module([window()])
+
+    def read_cover(window_id, area, own, timeout, passes):
+        asked.append((window_id, area, own, timeout, passes))
+        return screen_stream.Cover(screen_stream.COVER_CLEAR, 0)
+
+    module.read_cover = read_cover
+    opened = open_window_stream('Window 0: "Board", App: Board', "Board", (600, 500), (100, 50, 300, 250),
+                                module=module, system="darwin")
+    assert opened.cover()[:2] == (True, None)  # the stand-in stream publishes nothing: the system is asked
+    assert asked == [(1, (110, 70, 200, 200), "dev.thinkflowlab.openskydive", COVER_WAIT,
+                      ("openSkydive ring", "openSkydive ink"))]
+
+
+def test_what_is_over_the_area_comes_from_the_helper_only_while_its_read_is_current():
+    """``cover``: the helper's read if at most COVER_GAP old, with its age; otherwise the system once more; with no
+    answer from it, not known (the loop stops). Covered, or the area off the display, is said either way; a window
+    not on screen is not known; nothing is ever taken for clear that was not read as clear."""
+    import subprocess
+
+    from openskydive_bridge.area_stream import COVER_GAP
+
+    now = [2_000_000_000]
+    fresh, stale = now[0] - 20_000_000, now[0] - int((COVER_GAP + 0.01) * 1e9)
+    frames, asks = Frames([]), []
+    cover = screen_stream.Cover
+
+    def ask():
+        asks.append(1)
+        now[0] += 30_000_000  # the helper run once: 30 ms
+        if isinstance(answer[0], BaseException):
+            raise answer[0]
+        return answer[0]
+
+    answer = [cover(screen_stream.COVER_CLEAR, now[0])]
+    source = area_stream.CoveredWindowStream(frames, (600, 500), now_ns=lambda: now[0], monotonic=lambda: 100.0,
+                                             ask_cover=ask)
+    frames.cover = lambda: frames.latest
+    frames.latest = cover(screen_stream.COVER_CLEAR, fresh)
+    assert source.cover() == (True, None, 0.02) and not asks
+    frames.latest = cover(screen_stream.COVER_COVERED, fresh, 1, 7, 8)
+    assert source.cover()[:2] == (True, "another window is over the area (window 7 of process 8)") and not asks
+    frames.latest = cover(screen_stream.COVER_OFF_DISPLAY, fresh)
+    assert source.cover()[:2] == (True, "the area is not all on one display")
+    frames.latest = cover(screen_stream.COVER_NO_WINDOW, fresh)
+    assert source.cover()[:2] == (False, "the window was not on screen, so what is over the area cannot be told")
+    for latest in (cover(screen_stream.COVER_CLEAR, stale), None,
+                   cover(screen_stream.COVER_CLEAR, now[0] + 5_000_000)):  # stale, none yet, from ahead
+        frames.latest = latest
+        asks.clear()
+        known, why, age = source.cover()
+        assert (known, why) == (True, None) and asks == [1] and abs(age - 0.03) < 1e-9, latest  # its own age
+        stale, fresh = stale + 30_000_000, fresh + 30_000_000
+    frames.latest = cover(screen_stream.COVER_CLEAR, stale)
+    answer[0] = cover(screen_stream.COVER_COVERED, now[0], 2, 7, 8)
+    assert source.cover()[0] is True and "window 7" in source.cover()[1]
+    answer[0] = cover(screen_stream.COVER_NO_WINDOW, now[0])
+    assert source.cover()[0] is False
+    for error in (screen_stream.ScreenStreamError("x"), subprocess.TimeoutExpired("helper", 0.5), OSError("x")):
+        answer[0] = error
+        known, why, _ = source.cover()
+        assert not known and type(error).__name__ in why  # not known: never "nothing over it"
+
+    def torn():  # the helper's lock never settled: ScreenStream.cover gives up
+        raise screen_stream.ScreenStreamError("could not read the helper's windows over the area")
+
+    frames.cover = torn
+    answer[0] = cover(screen_stream.COVER_COVERED, now[0], 1, 7, 8)
+    asks.clear()
+    assert source.cover()[:2] == (True, "another window is over the area (window 7 of process 8)") and asks == [1]
+    assert not hasattr(WindowStream(Frames([]), (600, 500)), "cover")  # Linux, Windows: the loop asks nothing
+
+
+def test_only_openSkydives_click_through_overlays_are_left_out_and_they_are_the_apps_own():
+    """The titles left out are those of the windows app.rs keeps click-through (the ring's strips, the ink); the
+    bar, the questions and the mascot take clicks and are not among them."""
+    import re
+    from pathlib import Path
+
+    from openskydive_bridge.area_stream import OVERLAY_TITLES
+
+    app = (Path(__file__).resolve().parents[2] / "src-tauri" / "src" / "app.rs").read_text()
+    titles = set(re.findall(r'\.title\("([^"]+)"\)', app))
+    assert set(OVERLAY_TITLES) <= set(titles), titles
+    for title in ("openSkydive", "openSkydive mascot", "openSkydive Settings", "Welcome to openSkydive"):
+        assert title in titles and title not in OVERLAY_TITLES
+    assert re.search(r'title\("openSkydive ring"\)[\s\S]{0,800}?keep_click_through\(&strip\)', app)
+    assert re.search(r'let ink = ink\.as_ref\(\)\.window\(\);[\s\S]{0,200}?keep_click_through\(&ink\)', app)
 
 
 def test_a_still_frame_is_handed_out_again_only_on_the_streams_own_recent_confirmation_of_it():
@@ -269,6 +401,7 @@ def test_on_windows_the_display_at_the_windows_place_without_the_app_in_front_an
     assert isinstance(opened, WindowStream)
     # always the region (a window that comes over it shows), and no front_own: the loop asks the system
     assert module.started == [{"region": (10, 20, 600, 500), "window_id": 1}]
+    assert not hasattr(opened, "cover")  # nothing of the macOS window-list read: the loop runs as before
     module = Module([window(width=601, height=499)])  # a pixel of rounding
     assert isinstance(open_window_stream(caption, "Board", (600, 500), module=module, system="win32"), WindowStream)
     module = Module([window(width=3000, height=2000)])  # the driver shrinks it: no stream, the driver every cycle

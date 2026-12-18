@@ -117,6 +117,12 @@ CHECK_EVERY = 1.0
 # s a background driver read may take: longer, and the source is dropped and the driver read every cycle (a click
 # is never sent while the text and title checks are older than CHECK_EVERY + CHECK_DEADLINE + one cycle).
 CHECK_DEADLINE = 1.0
+# s at most from the start of the read that says nothing is over the area (a frame source's ``cover``) to sending
+# the click. The helper reads every 10 ms and a read up to ``area_stream.COVER_GAP`` (50 ms) old is taken; 10 ms more
+# is for the bridge's last steps before the send (a few hundred µs on the desktop) and the thread that asks. Past it
+# the source is asked once more, and if that answer is too old as well no click goes. What comes over the area after
+# the send, while the driver dispatches it, is the driver's hit test's to refuse.
+COVER_SEND_MAX = 0.06
 # Linux with a screen stream (``AreaClicker._streamed``): the title and text checks read the stream's newest frame
 # (text recognition) and the streamed window's X11 title, on the same CHECK_EVERY and CHECK_DEADLINE, and a frame they
 # read must be at most MAX_AGE old when they finish. The driver's read goes on beside them as a slow second source,
@@ -209,6 +215,7 @@ WHY = {
     "window_changed": "the window is not the one agreed to any more",
     "outside_changed": "the window around the area changed",
     "covered": "something came over the area",
+    "cover_unknown": "whether another window was over the area could not be read",
     "new_text": "new words showed in the area",
     "absent": "the target did not show in the area",
     "no_reaction": "the clicks did not change anything",
@@ -769,6 +776,18 @@ class AreaClicker:
                 if note is not None:
                     ended, detail = "held", note
                     break
+                cover_at = None  # when the read that says nothing is over the area began (the loop's clock)
+                if source is not None:  # last before the click: nothing over the area its frames cannot show
+                    why, cover_at = await self._cover_now(source, cycle)
+                    if why is None and cover_at is not None and self._clock() - cover_at > COVER_SEND_MAX:
+                        cycle["cover_again"] = True
+                        why, cover_at = await self._cover_now(source, cycle)
+                        if why is None and self._clock() - cover_at > COVER_SEND_MAX:
+                            why = ("cover_unknown", f"the read of the windows over the area was "
+                                                    f"{self._clock() - cover_at:.3f} s old at the click")
+                    if why is not None:
+                        ended, detail = why
+                        break
                 sent = self._clock()
                 age = sent - looked.frame.taken_at
                 if age > MAX_AGE:  # the bridge's answer took the time: this one is not sent, and it ends here
@@ -779,6 +798,12 @@ class AreaClicker:
                 if stop is not None:
                     ended, detail = stop
                     break
+                if cover_at is not None:  # the last look at how old "nothing over the area" is
+                    cycle["cover_age_ms"] = round((self._clock() - cover_at) * 1000, 1)
+                    if self._clock() - cover_at > COVER_SEND_MAX:
+                        ended, detail = "cover_unknown", (f"the read of the windows over the area was "
+                                                          f"{self._clock() - cover_at:.3f} s old at the click")
+                        break
                 cycle["read_to_click_ms"] = round(age * 1000, 1)  # only clicks that are sent
                 stage("sent")
                 stale = 0
@@ -913,7 +938,7 @@ class AreaClicker:
         started = self._clock()
         try:
             part, backdrop = _window_part(looked)
-            opened = await self._run(self._frames, looked.frame.caption, window[1], part)
+            opened = await self._run(self._frames, looked.frame.caption, window[1], part, tuple(area))
         except Exception as error:  # noqa: BLE001 - an opener that fails leaves the driver every cycle
             opened = f"the frame source could not open ({type(error).__name__})"
         if isinstance(opened, str):
@@ -996,6 +1021,27 @@ class AreaClicker:
                 return app
         cycle["front_from"] = "system"
         return self._front()
+
+    async def _cover_now(self, source: FrameSource, cycle: dict) -> tuple[tuple[str, str] | None, float | None]:
+        """Why no click may go now because of what is over the area (``covered``, ``cover_unknown``), or None, from
+        a source that can tell (``cover``); and when the read that says nothing is over it began, on the loop's clock
+        (None: the source does not tell). A source whose frames are its window's own pixels offers it; another window
+        over the area shows in none of them (nor in the driver's picture), so it is asked before every click."""
+        read = getattr(source, "cover", None)
+        if read is None:
+            return None, None
+        started = self._clock()
+        try:
+            known, why, age = await self._run(read)
+        except Exception as error:  # noqa: BLE001 - unknown is not "nothing over it"
+            known, why, age = False, f"the frame source failed ({type(error).__name__})", 0.0
+        now = self._clock()
+        cycle["cover_ms"] = round((now - started) * 1000, 1)
+        if not known:
+            return ("cover_unknown", why or "no answer"), None
+        if why is not None:
+            return ("covered", why), None
+        return None, now - max(0.0, age)
 
     def _close_source(self, source: FrameSource) -> None:
         try:

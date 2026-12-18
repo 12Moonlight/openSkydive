@@ -39,9 +39,11 @@ def test_on_linux_the_window_is_taken_by_itself(monkeypatch):
     monkeypatch.setattr(area_stream.sys, "platform", "linux")
     assert isinstance(area_stream.open_window_stream(caption, "t", (80, 40), module=Module), area_stream.WindowStream)
     assert opened[-1]["region"] is None and opened[-1]["window_id"] == 7  # the window by itself, not its place
+    assert not any(k.startswith("cover") for k in opened[-1])  # the Linux helper reads no windows over the area
     monkeypatch.setattr(area_stream.sys, "platform", "darwin")
-    area_stream.open_window_stream(caption, "t", (80, 40), module=Module)
-    assert opened[-1]["region"] == (1, 2, 80, 40)  # macOS: its place on screen (``MODE``)
+    assert isinstance(area_stream.open_window_stream(caption, "t", (80, 40), module=Module, system="darwin"),
+                      area_stream.CoveredWindowStream)
+    assert opened[-1]["region"] is None and opened[-1]["cover_area"] == (1.0, 2.0, 80.0, 40.0)  # macOS (``MODE``)
 
 
 def test_on_windows_the_screen_stream_where_its_helper_is_else_why_not(monkeypatch):
