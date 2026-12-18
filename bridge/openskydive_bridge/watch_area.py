@@ -72,7 +72,7 @@ from PIL import Image, ImageDraw
 
 from . import driver_options
 from .authorizer import MORE_TEXT, PREVIEW_LIMIT, Agreement, fit_screen_text, fit_target, sent_scrub
-from .frame_source import FrameSource, Opener, WindowChanged
+from .frame_source import FrameSource, Opener, Refused, WindowChanged
 from .color_block import Block, Why, agreed, changed, find, matches
 from .desk_input import AreaInput
 from .locate import MIN_REGION, locate_with
@@ -250,6 +250,7 @@ WHY = {
     "bad_area": "the area cannot be used",
     "no_preview": "the question could not show the area",
     "sources_disagree": "the screen stream and the driver's picture of the window disagree",
+    "unsafe": "nothing here can tell whether a window is over the area",
 }
 
 
@@ -642,10 +643,13 @@ class AreaClicker:
                 if source is not None and (self._check_late(scheck, last_scheck) if streamed
                                            else self._check_late(check, last_check)):
                     record["frames_stopped"] = (f"the background {'check of the stream' if streamed else 'read'} of "
-                                                f"the window took over {CHECK_DEADLINE:g} s, so the driver is read "
-                                                "every cycle")
+                                                f"the window took over {CHECK_DEADLINE:g} s"
+                                                + ("" if self._linux() else ", so the driver is read every cycle"))
                     check = self._drop_check(check)
                     source = self._close_source(source)
+                    if (lost := self._lost(record)) is not None:
+                        ended, detail = lost
+                        break
                 looked = None
                 if source is not None:
                     try:
@@ -653,6 +657,9 @@ class AreaClicker:
                     except Exception as error:  # noqa: BLE001 - unknown is not unchanged: stop using the source
                         record["frames_stopped"] = f"the frame source failed ({type(error).__name__})"
                         source, why = self._close_source(source), None
+                        if (lost := self._lost(record)) is not None:
+                            ended, detail = lost
+                            break
                     if why is not None:
                         ended, detail = "window_changed", why
                         break
@@ -665,6 +672,9 @@ class AreaClicker:
                         record["frames_stopped"] = looked
                         source = self._close_source(source)
                         looked = None
+                        if (lost := self._lost(record)) is not None:
+                            ended, detail = lost
+                            break
                     elif looked is not None:
                         seen_seq = looked.seq
                 if source is None and streamed:  # the driver every cycle from here: its own reads are the checks
@@ -688,6 +698,9 @@ class AreaClicker:
                     reference = looked.grid
                     if self._frames is not None:
                         opened = await self._open_source(looked, window, area, block, reference, record)
+                        if isinstance(opened, Refused):  # not the driver instead: it cannot see what covers
+                            ended, detail = "unsafe", str(opened)
+                            break
                         if opened is not None:
                             source, seen_seq, backdrop = opened
                             last_check = self._clock()
@@ -974,10 +987,10 @@ class AreaClicker:
         return StreamCheck(_visual_lines(visual), title, age)
 
     async def _open_source(self, looked: Look, window, area, block: Block, reference: Grid,
-                           record: dict) -> tuple[FrameSource, int, Any] | None:
+                           record: dict) -> tuple[FrameSource, int, Any] | Refused | None:
         """The window's frame source, once its first frame agrees with the driver's picture ``looked`` (the window
-        around the area, the agreed block in it); else None, with why in the run log (the driver every cycle). A
-        source that is not used is closed, whatever happened."""
+        around the area, the agreed block in it); else None, with why in the run log (the driver every cycle), or
+        the opener's ``Refused`` (the loop ends). A source that is not used is closed, whatever happened."""
         started = self._clock()
         try:
             part, backdrop = _window_part(looked)
@@ -986,7 +999,7 @@ class AreaClicker:
             opened = f"the frame source could not open ({type(error).__name__})"
         if isinstance(opened, str):
             record["frames"] = opened
-            return None
+            return opened if isinstance(opened, Refused) else None
         why: str | None = "it was not checked"
         try:
             shot = await self._run(opened.next, -1, FIRST_FRAME_WAIT)
@@ -1088,6 +1101,17 @@ class AreaClicker:
         if why is not None:
             return ("covered", why), None
         return None, started - max(0.0, age)
+
+    def _linux(self) -> bool:
+        return (self._system or sys.platform).startswith("linux")
+
+    def _lost(self, record: dict) -> tuple[str, str] | None:
+        """On Linux, why a source that was in use and stopped ends the loop: the driver's picture there is the
+        window's own pixels even under another window, so reading it instead would click with no cover check.
+        Elsewhere None: the driver every cycle, its pixels show what covers the window."""
+        if not self._linux():
+            return None
+        return "unsafe", f"the screen stream stopped ({record.get('frames_stopped')}) and it is not read again"
 
     def _close_source(self, source: FrameSource) -> None:
         try:
