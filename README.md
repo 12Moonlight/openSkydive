@@ -46,6 +46,15 @@ https://github.com/user-attachments/assets/86c48cc8-d33d-4a9b-8b21-6c6cd51c13e8
 | Windows x64 | SmartScreen warns because the installer is unsigned. Choose **More info → Run anyway**. |
 | Linux x64 | `sudo apt install ./openSkydive-Linux.deb`. It needs an X11 session and a system whose python3 is 3.12, such as Ubuntu 24.04. [More on Linux](docs/linux.md) |
 
+Check a download against the latest release's
+[SHA256SUMS](https://github.com/ThinkFlowLab/openSkydive/releases/latest/download/SHA256SUMS): save it next to
+the installer and run `sha256sum -c --ignore-missing SHA256SUMS` (macOS:
+`shasum -a 256 -c --ignore-missing SHA256SUMS`). `--ignore-missing` skips the installers for the other systems,
+which you did not download. On Windows, run
+`Get-FileHash openSkydive-Windows-setup.exe -Algorithm SHA256` in PowerShell and compare the hash it prints
+with the `openSkydive-Windows-setup.exe` line in `SHA256SUMS`. The comparison ignores case:
+`Get-FileHash` prints capital letters and `SHA256SUMS` has small letters.
+
 [All releases](https://github.com/ThinkFlowLab/openSkydive/releases) · [Run from source](#run-from-source) · [Build the installers yourself](docs/building.md)
 
 openSkydive is a small glass overlay at the top of your screen. Press **⌥Space** (Windows and Linux: **Ctrl+Shift+Space**),
