@@ -330,6 +330,13 @@ the window and the point from the click's own code:
   "at most one click" bound does not cover them there.
 - **Not verified on a real Windows machine**: the app in front, the input by kind, the overlay stepping
   aside (Tauri's click-through) and Windows text recognition.
+- **Area mode speed on Windows needs the screen stream helper**, built with
+  `scripts/build-screen-stream-win.ps1` (Windows' own C# compiler, nothing to install). It reads the display
+  at the window's place (Windows.Graphics.Capture) into shared memory on this computer; nothing leaves it,
+  and Windows draws its capture border around that display while it runs. Without the helper, or for a
+  window the driver shows scaled down, each click reads the driver's picture (0.2–0.6 s), which mostly
+  stops the area mode as too slow. It gives no "screen unchanged" signal, so a still page is read from the
+  driver too. Built and checked only offline so far.
 - **Linux: only with RapidOCR, and not yet run on a Linux desktop with a GPU.** Under X11 only (no Wayland).
   The checks are the same code as on macOS and are tested offline with Linux's driver answers
   (`test_watch_area_linux.py`); the screen stream's covered-window check is tested under Xvfb. RapidOCR reads
