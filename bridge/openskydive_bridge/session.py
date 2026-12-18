@@ -81,10 +81,13 @@ class Session:
         scope: Scope,
         foreground: Foreground | None = None,
         hands_timeout: float = HANDS_TIMEOUT,
+        on_app_gone: Callable[[], None] = lambda: None,
     ):
         self._agent = agent
         self._scope = scope
-        self._emit = emit
+        self._app_is_gone = False
+        self._on_app_gone = on_app_gone
+        self._emit = self._to_the_app(emit)
         self._confirm = confirm
         self._confirm_all = confirm_all
         self._keys_timeout = keys_timeout
@@ -120,9 +123,42 @@ class Session:
     async def handle(self, command: Command) -> None:
         await self._commands[command.type](command)
 
+    def _to_the_app(self, emit: Callable[[Event], None]) -> Callable[[Event], None]:
+        """``emit``, for as long as the app reads what it writes.
+
+        When writing fails the app is gone (ended by force, say): the current run is stopped there and then, before
+        its agent can make another call, and nothing more is written. Raising instead would reach code that is
+        handling the stop itself, and turn the cancellation into an error the agent takes as one failed call.
+        No run begins after that either (``_begin``)."""
+
+        def send(event: Event) -> None:
+            if self._app_is_gone:
+                return
+            try:
+                emit(event)
+            except OSError as error:
+                self._app_is_gone = True
+                log.warning("The app no longer reads the bridge (%s): stopping the task", type(error).__name__)
+                self._app_gone()
+
+        return send
+
+    def _app_gone(self) -> None:
+        if self._run is not None and not self._run.ended:
+            self._arbiter.signal(stop())
+        if self._worker is not None:
+            self._worker.cancel()
+        self._on_app_gone()
+
     async def close(self) -> None:
-        """Stop whatever is running; call when the app goes away."""
-        await self._halt()
+        """Stop whatever is running; call when the app goes away.
+
+        The app may be gone already (ended by force): then telling it fails, and the run is stopped all the same.
+        """
+        try:
+            await self._halt()
+        except OSError as error:
+            log.info("Stopped the task; the app could not be told (%s)", type(error).__name__)
 
     async def _start(self, command: Command) -> None:
         self._mode = command.mode
@@ -230,6 +266,8 @@ class Session:
     async def _begin(self, task: str, request: str, agent: AgentPort, *, pictures: bool = False) -> None:
         """``pictures``: the overlay that sent the task shows a question's picture (it said so in ``ui``)."""
         await self._halt()
+        if self._app_is_gone:
+            return  # nobody would see the run: it does not begin
         self._driver = agent if isinstance(agent, Driver) else None
         run = Run(task, self._emit, self._keys_timeout, screen=self._screen, hands_timeout=self._hands_timeout)
         self._arbiter.begin(run.say, on_resume=self._resumed, steer=getattr(agent, "steer", None))
@@ -249,6 +287,8 @@ class Session:
         self._run = run
         self._authorize = authorize
         run.say("thinking")
+        if self._app_is_gone:
+            return  # saying so found the app gone: no worker, no model call
         self._worker = asyncio.create_task(self._drive(agent, run, request, self._conversations[task], authorize))
 
     def _resumed(self) -> None:
@@ -256,14 +296,19 @@ class Session:
             self._hands_off.started()
 
     async def _halt(self) -> None:
-        """End the current run, if any, and wait until its agent has let go."""
-        if self._run is not None:
-            self._arbiter.signal(stop())
-            self._run.stopped()
+        """End the current run, if any, and wait until its agent has let go.
+
+        The agent is cancelled even when saying "stopped" fails: once the app is gone every event fails, and a run
+        left going would carry on to its next model call and its next input with nobody watching."""
         worker, self._worker = self._worker, None
-        if worker is not None:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
+        try:
+            if self._run is not None:
+                self._arbiter.signal(stop())
+                self._run.stopped()
+        finally:
+            if worker is not None:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
     async def _drive(
         self, agent: AgentPort, run: Run, query: str, conversation_id: str, authorize: Authorizer
