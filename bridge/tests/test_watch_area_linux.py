@@ -6,14 +6,16 @@ with a recognizer that reads the scene drawn (RapidOCR itself is tested in test_
 on every system; these hold that nothing in it is lost where the text comes from the bridge instead of the driver.
 """
 
+import asyncio
 import base64
 import re
 from types import SimpleNamespace
 
-from openskydive_bridge.watch_area import MAX_AGE
+from openskydive_bridge.frame_source import WindowChanged
+from openskydive_bridge.watch_area import BYPASS_LIMIT, CHECK_DEADLINE, MAX_AGE
 from openskydive_bridge.watch_click import TextFrames
 
-from .test_watch_area import SIZE, Hands, Stream, StreamDesk, at, board, clicked, go, loop, moving
+from .test_watch_area import SIZE, Hands, Model, Stream, StreamDesk, at, board, clicked, go, loop, moving
 
 _PNG = bytes([137, 80, 78, 71, 13, 10, 26, 10])
 
@@ -29,6 +31,7 @@ class LinuxDesk(StreamDesk):
     def __init__(self, scenes, ocr_fails_after=None, **kwargs):
         super().__init__(scenes, **kwargs)
         self.recognised, self.ocr_fails_after = 0, ocr_fails_after
+        self.follow = None  # a stream whose last frame's scene the driver's reads show (the same screen)
         self.looks = TextFrames(self.call, self.allow, clock=self.clock, recognize=self.recognize)
 
     async def allow(self, title, code):
@@ -38,6 +41,8 @@ class LinuxDesk(StreamDesk):
         mark = re.search(r"'(OSD_POINT_CHECK_[0-9a-f]+)'", arguments["code"]).group(1)
         self.now += self.read_takes
         scene = self.scenes.pop(0) if len(self.scenes) > 1 else self.scenes[0]
+        if self.follow is not None and not self.follow.closed and getattr(self.follow, "shown", None) is not None:
+            scene = self.follow.shown
         self.last = self.read_scene = scene  # a stream frame may change ``last`` before the text is read
         frame, _ = board(**scene)
         width, height = scene.get("size", SIZE)
@@ -119,3 +124,431 @@ def test_on_linux_your_input_stops_it():
     desk = LinuxDesk(moving(10))
     done = go(loop(desk, hands=Hands(after=2), moved=lambda: moved.append(1)))
     assert done.ended == "user_input" and done.clicks == 2 and moved == [1]
+
+
+# --- Linux with a screen stream: the checks read its frames, the driver's read goes on beside them --------------------
+
+
+class Reader:
+    """The loop's look (``TextFrames`` in the bridge) with the text recognition the stream checks use."""
+
+    def __init__(self, desk, recognize):
+        self.desk, self.recognize = desk, recognize
+
+    async def __call__(self, app, window=None):
+        return await self.desk.read(app, window)
+
+
+class TitledStream(Stream):
+    """A Linux stream: its window's X11 title (``area_stream.x11_title``), and the text of the scene it showed last."""
+
+    def __init__(self, desk, frames, titles=None, ocr_takes=0.0, **kwargs):
+        super().__init__(desk, frames, **kwargs)
+        self.titles, self.ocr_takes, self.read_titles, self.recognised = list(titles or []), ocr_takes, 0, 0
+
+    def next(self, after, wait):
+        shot = super().next(after, wait)
+        if not isinstance(shot, (str, type(None))):
+            self.shown = self.desk.last  # the frame's own scene (a driver read may set ``last`` later)
+        return shot
+
+    def title(self):
+        self.read_titles += 1
+        return self.titles.pop(0) if len(self.titles) > 1 else (self.titles[0] if self.titles else "Board")
+
+    def recognize(self, image):
+        self.recognised += 1
+        self.desk.now += self.ocr_takes
+        assert image.size == SIZE  # the window's part of the frame, no rulers
+        return {"source": "linuxRapidOCR", "status": "complete", "language": None, "truncated": False,
+                "lines": [{"text": text, "rect": {"x": x - 20, "y": y - 6, "width": 40, "height": 12}}
+                          for text, x, y in self.shown.get("lines", ())]}
+
+
+def streamed(desk, stream, system="linux", follow=True, **kwargs):
+    """The loop over ``stream``; ``follow``: the driver's reads show the stream's last frame (one screen)."""
+    desk.follow = stream if follow else None
+    return loop(desk, frames=stream.open, read=Reader(desk, stream.recognize), system=system, **kwargs)
+
+
+def test_on_linux_with_a_stream_its_frames_are_checked_and_the_driver_is_read_beside_them():
+    desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(30, start=3))
+    done = go(streamed(desk, stream), most=12)
+    assert done.clicks == 12 and done.record["checks_from"] == "stream, with the driver beside it"
+    assert stream.recognised >= 2 and stream.read_titles >= 2
+    kinds = [c.get("from", "driver") for c in done.record["checks"]]
+    assert "stream" in kinds and "driver" in kinds  # both sources, every CHECK_EVERY
+    assert all(c["age_ms"] <= MAX_AGE * 1000 for c in done.record["checks"] if c.get("from") == "stream")
+
+
+def test_on_linux_new_words_in_a_stream_frame_stop_it():
+    desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(4, start=3)
+                          + [{**scene, "lines": (("Game over", 260, 260),)} for scene in moving(20, start=7)])
+    done = go(streamed(desk, stream))
+    assert done.ended == "new_text" and "game over" in done.text and stream.closed
+    assert done.record["cycles"][-1].get("by_check") == "stream"
+
+
+def test_on_linux_a_new_title_of_the_streamed_window_stops_it():
+    desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(300, start=3), titles=["Board", "Board", "Bank login"])
+    done = go(streamed(desk, stream))
+    assert done.ended in ("window_changed", "sources_disagree") and "title" in done.text and stream.closed
+
+
+def test_on_linux_a_title_that_cannot_be_read_stops_it():
+    desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(30, start=3), titles=[None])
+    done = go(streamed(desk, stream))
+    assert done.ended == "window_changed"
+
+
+def test_on_linux_a_stream_check_whose_frame_is_older_than_max_age_when_read_fails_and_stops_it():
+    desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(30, start=3), ocr_takes=MAX_AGE + 0.05)
+    done = go(streamed(desk, stream))
+    assert done.ended == "no_picture" and "s old" in done.text
+
+
+def test_on_linux_a_stream_check_that_fails_is_never_a_pass():
+    desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(30, start=3))
+
+    def broken(image):
+        raise RuntimeError("the engine stopped")
+
+    stream.recognize = broken
+    done = go(streamed(desk, stream))
+    assert done.ended == "no_picture" and "check of the stream's frame failed" in done.text
+
+
+def test_on_linux_new_words_the_driver_reads_beside_the_stream_stop_it_though_the_stream_shows_none():
+    desk = LinuxDesk([{"lit": (2, 3)}] * 2 + [{"lit": (2, 3), "lines": (("Game over", 260, 260),)}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(300, start=3))
+    done = go(streamed(desk, stream, follow=False))
+    assert done.ended == "new_text" and "game over" in done.text and done.record["cycles"][-1].get("by_check") is True
+
+
+def test_on_linux_a_driver_read_beside_the_stream_that_fails_stops_it():
+    desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3, ocr_fails_after=2)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(40, start=3))
+    done = go(streamed(desk, stream))
+    assert done.ended == "no_picture" and "text recognition failed" in done.text
+
+
+class StalledDriverDesk(LinuxDesk):
+    """A driver whose reads after the first ``answers`` never finish."""
+
+    def __init__(self, scenes, answers, **kwargs):
+        super().__init__(scenes, **kwargs)
+        self.answers = answers
+
+    stalled_at = None
+
+    async def call(self, name, arguments):
+        self.answers -= 1
+        if self.answers < 0:
+            self.stalled_at = self.now
+            await asyncio.Event().wait()
+        return await super().call(name, arguments)
+
+    async def step(self, name, arguments):
+        self.sent_at = [*getattr(self, "sent_at", []), self.now]
+        return await super().step(name, arguments)
+
+
+def test_on_linux_a_driver_that_stops_answering_beside_the_stream_stops_it_within_the_bypass_limit():
+    desk = StalledDriverDesk([{"lit": (2, 3)}], answers=2, click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(3000, start=3))
+    done = go(streamed(desk, stream), most=3000, seconds=60)
+    assert done.ended == "driver_timeout" and f"{BYPASS_LIMIT:g} s" in done.text
+    assert done.record["seconds"] <= BYPASS_LIMIT + 1.5  # from the last read that finished, one cycle and a click
+    # no click while the driver's read was in flight: the driver takes one call at a time, so it would wait
+    assert desk.sent_at and max(desk.sent_at) <= desk.stalled_at
+
+
+def test_on_linux_a_stream_that_stops_leaves_the_driver_every_cycle_with_its_own_checks():
+    desk = LinuxDesk([{"lit": (2, 3)}] + moving(8, start=3), click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(3, start=3) + ["the screen stream stopped: gone"])
+    done = go(streamed(desk, stream), most=6)
+    assert done.clicks == 6 and done.record["frames_stopped"] == "the screen stream stopped: gone"
+    assert [c.get("source", "driver") for c in done.record["cycles"]][-1] == "driver"
+
+
+class SlowModel(Model):
+    """A model that takes 0.35 s: the check's deadline passes between a cycle's top and its click."""
+
+    def locate(self, image, description):
+        self.desk.now += 0.35
+        return super().locate(image, description)
+
+
+def test_a_stream_check_late_past_the_deadline_drops_the_stream_and_holds_the_click():
+    desk = LinuxDesk([{"lit": (2, 3)}] + moving(30, start=3), click_takes=0.02)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(40, start=3))
+
+    began, sent = [], []
+
+    async def run(function, *args):
+        if function == stream.recognize:  # the stream's text check never finishes
+            began.append(desk.now)
+            await asyncio.Event().wait()
+        return function(*args)
+
+    step = desk.step
+
+    async def timed(name, arguments):
+        sent.append(desk.now)
+        return await step(name, arguments)
+
+    desk.step = timed
+    done = go(streamed(desk, stream, run=run, model=SlowModel), most=14)
+    assert len(began) == 1
+    frames_sent = [s for s, c in zip(sent, [c for c in done.record["cycles"] if "read_to_click_ms" in c])
+                   if c.get("source") == "frames"]
+    asked = began[0] - 0.35  # the check is asked for at the cycle's look, and begins to read after the model
+    assert frames_sent and max(frames_sent) <= asked + CHECK_DEADLINE  # none from a frame once it was late
+    assert done.record["frames_stopped"] == (f"the background check of the stream of the window took over "
+                                             f"{CHECK_DEADLINE:g} s, so the driver is read every cycle")
+    assert done.clicks == 14 and stream.closed
+
+
+def test_on_macos_and_windows_a_stream_that_reads_titles_changes_nothing():
+    for system in ("darwin", "win32"):
+        desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3)
+        stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(30, start=3), titles=["Bank login"])
+        done = go(streamed(desk, stream, system=system), most=10)
+        assert done.clicks == 10 and "checks_from" not in done.record, system
+        assert stream.recognised == 0 and stream.read_titles == 0, system
+        assert all("from" not in c for c in done.record.get("checks", [])), system
+
+
+def test_without_text_recognition_a_linux_stream_keeps_the_driver_checks():
+    desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(30, start=3), titles=["Bank login"])
+    done = go(loop(desk, frames=stream.open, system="linux"), most=10)
+    assert done.clicks == 10 and "checks_from" not in done.record and stream.read_titles == 0
+
+
+class CoveringFrames(TitledStream):
+    """A stream whose frame records that another window came over the window (``area_stream.WindowStream.next``)."""
+
+    def __init__(self, desk, frames, covered_at, **kwargs):
+        super().__init__(desk, frames, **kwargs)
+        self.covered_at = covered_at
+
+    def next(self, after, wait):
+        if self.calls >= self.covered_at:
+            self.calls += 1
+            return WindowChanged("a frame was taken after this: another window is over it")
+        return super().next(after, wait)
+
+
+def test_on_linux_a_frame_taken_with_a_window_over_it_ends_it_and_the_driver_is_never_read_instead():
+    desk = LinuxDesk([{"lit": (2, 3)}] + moving(10, start=3), click_takes=0.3)
+    stream = CoveringFrames(desk, [{"lit": (2, 3)}] + moving(30, start=3), covered_at=4)
+    done = go(streamed(desk, stream))
+    assert done.ended == "window_changed" and "another window is over it" in done.text and stream.closed
+    assert all(c.get("source") == "frames" for c in done.record["cycles"][1:] if "read_to_click_ms" in c)
+
+
+def test_on_macos_a_frame_taken_after_a_window_change_still_leaves_the_driver_every_cycle_as_before():
+    desk = LinuxDesk([{"lit": (2, 3)}] + moving(10, start=3), click_takes=0.3)
+    stream = CoveringFrames(desk, [{"lit": (2, 3)}] + moving(30, start=3), covered_at=4)
+    done = go(streamed(desk, stream, system="darwin"), most=6)
+    assert done.record["frames_stopped"] == "a frame was taken after this: another window is over it"
+
+
+# --- The driver's read held against the stream (review of #127) -----------------------------------------------------
+
+
+def test_on_linux_a_stream_that_shows_other_pictures_than_the_drivers_stops_it():
+    """A stream stuck on an old run of frames, with fresh times: the driver's picture matches none of them."""
+    desk = LinuxDesk([{"lit": (2, 3)}] * 2 + moving(400, start=20), click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(400, start=3))
+    done = go(streamed(desk, stream, follow=False), most=400, seconds=60)
+    assert done.ended == "sources_disagree" and "stream frames" in done.text and stream.closed
+
+
+def test_on_linux_stream_text_that_comes_back_empty_while_the_driver_reads_the_words_stops_it():
+    words = {"lines": (("Level one", 260, 120),)}
+    desk = LinuxDesk([{"lit": (2, 3), **words}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3), **words}] + [{**s, **words} for s in moving(300, start=3)])
+    read = stream.recognize
+
+    def empty(image):  # the stream's text recognition sees nothing (the driver's still reads the words)
+        found = read(image)
+        return {**found, "lines": []}
+
+    stream.recognize = empty
+    done = go(streamed(desk, stream), most=300, seconds=60)
+    assert done.ended == "sources_disagree" and "words in the area differ" in done.text
+
+
+def test_on_linux_a_title_read_that_raises_stops_it():
+    from openskydive_bridge.x11 import X11Error
+
+    desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(300, start=3))
+
+    def broken():
+        raise X11Error("the connection to the X server was lost")
+
+    stream.title = broken
+    done = go(streamed(desk, stream))
+    assert done.ended == "no_picture" and "X11Error" in done.text
+
+
+def test_on_linux_a_check_that_finished_during_the_model_is_handled_before_the_click():
+    desk = LinuxDesk([{"lit": (2, 3)}], click_takes=0.3)
+    over = [{**scene, "lines": (("Game over", 260, 120),)} for scene in moving(100, start=8)]
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(5, start=3) + over)
+
+    began = []
+
+    async def run(function, *args):  # the check runs, and finishes, while the model does
+        if function == stream.recognize and stream.shown.get("lines"):
+            began.append(len(desk.log))
+        elif function not in (stream.recognize, stream.title):
+            for _ in range(5):
+                await asyncio.sleep(0)
+        return function(*args)
+
+    done = go(streamed(desk, stream, run=run, follow=False))
+    assert done.ended == "new_text" and began and done.record["cycles"][-1].get("by_check") == "stream"
+    assert len(desk.log) == began[0]  # no click once the check that found the words had begun
+
+
+class TimedHands(Hands):
+    """Your input from ``desk.now`` >= ``at`` on (None: not yet set)."""
+
+    def __init__(self, desk, at=None):
+        super().__init__()
+        self.desk, self.at = desk, at
+
+    def user_active(self):
+        return self.at is not None and self.desk.now >= self.at
+
+
+def test_on_linux_your_input_while_clicks_wait_for_the_drivers_read_stops_it():
+    class Desk(StalledDriverDesk):
+        async def call(self, name, arguments):
+            if self.answers <= 0 and hands.at is None:
+                hands.at = self.now + 0.5  # your move half a second into the held read
+            return await super().call(name, arguments)
+
+    desk = Desk([{"lit": (2, 3)}], answers=2, click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(3000, start=3))
+    hands = TimedHands(desk)
+    done = go(streamed(desk, stream, hands=hands), most=3000, seconds=60)
+    assert done.ended == "user_input" and max(desk.sent_at) <= hands.at
+
+
+class SerialDesk(LinuxDesk):
+    """A driver that takes one call at a time, a read taking 0.8 s (the Linux driver, 12-18)."""
+
+    def __init__(self, scenes, hands, **kwargs):
+        super().__init__(scenes, **kwargs)
+        self.lock, self.reads, self.hands = asyncio.Lock(), 0, hands
+
+    async def call(self, name, arguments):
+        async with self.lock:
+            self.reads += 1
+            if self.reads >= 3 and self.hands.at is None:  # the first read beside the stream
+                self.hands.at = self.now + 0.4
+            for _ in range(20):
+                self.now += 0.04
+                await asyncio.sleep(0)
+            return await super().call(name, arguments)
+
+    async def step(self, name, arguments):
+        async with self.lock:
+            return await super().step(name, arguments)
+
+
+class MoveHands(TimedHands):
+    """A pointer move at ``at``: hidden when it comes while a click is in flight (the click moves the pointer
+    after it, and where the click leaves it is taken as the loop's)."""
+
+    def __init__(self, desk):
+        super().__init__(desk)
+        self.since, self.hidden = None, False
+
+    def acting(self):
+        self.since = self.desk.now
+
+    def acted(self):
+        if self.at is not None and self.since < self.at <= self.desk.now:
+            self.hidden = True
+        self.since = None
+        self.clicks += 1
+
+    def user_active(self):
+        return super().user_active() and not self.hidden and self.since is None
+
+
+def test_on_linux_a_pointer_move_during_the_drivers_read_is_not_hidden_by_a_click_waiting_for_it():
+    """The 12-18 desktop run: 4 of 7 moves were missed while clicks waited for the driver's read."""
+    hands = MoveHands(None)
+    desk = SerialDesk([{"lit": (2, 3)}], hands, click_takes=0.02)
+    hands.desk = desk
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(3000, start=3))
+    done = go(streamed(desk, stream, hands=hands), most=3000, seconds=60)
+    assert done.ended == "user_input" and not hands.hidden
+
+
+def test_on_linux_driver_text_that_comes_back_empty_while_the_stream_reads_the_words_stops_it():
+    words = {"lines": (("Level one", 260, 120),)}
+
+    class Desk(LinuxDesk):
+        def recognize(self, image):  # the driver's picture's text comes back empty after the first two reads
+            found = super().recognize(image)
+            return {**found, "lines": []} if self.recognised > 2 else found
+
+    desk = Desk([{"lit": (2, 3), **words}], click_takes=0.3)
+    stream = TitledStream(desk, [{"lit": (2, 3), **words}] + [{**s, **words} for s in moving(300, start=3)])
+    done = go(streamed(desk, stream), most=300, seconds=60)
+    assert done.ended == "sources_disagree" and "words in the area differ" in done.text
+
+
+def test_on_linux_a_title_that_changed_by_the_time_the_drivers_read_ended_stops_it_at_once():
+    class Desk(LinuxDesk):
+        async def call(self, name, arguments):
+            result = await super().call(name, arguments)
+            if self.reads_done == 2:  # the first read beside the stream: the title changes as it ends
+                stream.titles = ["Bank login"]
+                self.changed_at = len(self.log)
+            self.reads_done += 1
+            return result
+
+    desk = Desk([{"lit": (2, 3)}], click_takes=0.3)
+    desk.reads_done = 0
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(300, start=3))
+    done = go(streamed(desk, stream))
+    assert done.ended == "sources_disagree" and "title" in done.text
+    assert len(desk.log) == desk.changed_at  # no click once the title changed
+
+
+def test_on_linux_a_title_that_cannot_be_read_as_the_drivers_read_ends_stops_it():
+    from openskydive_bridge.x11 import X11Error
+
+    def broken():
+        raise X11Error("the connection to the X server was lost")
+
+    class Desk(LinuxDesk):
+        async def call(self, name, arguments):
+            result = await super().call(name, arguments)
+            if self.reads_done == 2:  # the first read beside the stream: the title read fails as it ends
+                stream.title = broken
+                self.failed_at = len(self.log)
+            self.reads_done += 1
+            return result
+
+    desk = Desk([{"lit": (2, 3)}], click_takes=0.3)
+    desk.reads_done = 0
+    stream = TitledStream(desk, [{"lit": (2, 3)}] + moving(300, start=3))
+    done = go(streamed(desk, stream))
+    assert done.ended == "sources_disagree" and "title could not be read (X11Error)" in done.text
+    assert len(desk.log) == desk.failed_at
