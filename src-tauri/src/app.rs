@@ -547,12 +547,15 @@ fn platform() -> &'static str {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct NewEntry {
     request: String,
     mode: String,
     outcome: String,
     summary: String,
     steps: u32,
+    #[serde(default)]
+    duration_ms: Option<u64>,
 }
 
 #[tauri::command]
@@ -568,6 +571,7 @@ fn record_history(core: tauri::State<'_, Core>, entry: NewEntry) {
         outcome: entry.outcome,
         summary: entry.summary,
         steps: entry.steps,
+        duration_ms: entry.duration_ms,
     };
     let _ = core.history.append(&entry);
 }
