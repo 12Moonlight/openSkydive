@@ -56,6 +56,8 @@ Run "Installing computer-use into the runtime"
 $leftOut = "$PSScriptRoot\left-out-packages.txt", "$PSScriptRoot\left-out-unless-mlx.txt"
 uv pip uninstall --python "$Runtime\python.exe" --break-system-packages -r $leftOut[0] -r $leftOut[1]
 Run "Leaving out the packages the app never imports"
+# Deletes what nothing the app runs reads: test suites, pip, headers, Tcl/Tk and more (see the script).
+& "$Runtime\python.exe" -B -s "$Root\scripts\prune_runtime.py" $Runtime; Run "Pruning the runtime"
 # Hash-checked bytecode stays valid after copies reset file times, so Python never rewrites it in the app.
 & "$Runtime\python.exe" -m compileall -q -f -j 0 --invalidation-mode unchecked-hash "$Runtime\Lib"
 Run "Compiling the runtime's bytecode"

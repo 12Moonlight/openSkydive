@@ -64,6 +64,9 @@ fi
 left_out=("$ROOT/scripts/left-out-packages.txt")
 [ "$mlx" = 1 ] || left_out+=("$ROOT/scripts/left-out-unless-mlx.txt")
 uv pip uninstall --python "$RUNTIME/bin/python3" --break-system-packages "${left_out[@]/#/-r}"
+# Deletes what nothing the app runs reads: test suites, pip, headers, Tcl/Tk and more (see the script). On macOS
+# this runs before build-dmg.sh signs the app.
+"$RUNTIME/bin/python3" -B -s "$ROOT/scripts/prune_runtime.py" "$RUNTIME"
 # Hash-checked bytecode stays valid after copies reset file times, so Python never rewrites it in the app.
 "$RUNTIME/bin/python3" -m compileall -q -f -j 0 --invalidation-mode unchecked-hash "$RUNTIME/lib"
 
