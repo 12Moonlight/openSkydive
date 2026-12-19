@@ -19,11 +19,22 @@ a synthetic grid scored 0.3 to 0.9 and a grid with nothing lit 0.00; on real win
 Windows CPU) absent targets scored 0.42 to 0.92, among the hits. So ``MIN_SCORE`` is 0.1, a floor
 for "nothing stands out" only; any point above it is a candidate, checked by the text under it.
 Below ``LOW_SCORE`` without a region, the answer suggests looking again with ``region`` around
-the candidate: in a large window a small target was hit 17 times in 100 in the whole picture and
-99 in 100 with a region around it (``qa/local-model/locate_bench.py``).
+the candidate: with one pass, in a large window a small target was hit 17 times in 100 in the whole
+picture and 99 in 100 with a region around it (``qa/local-model/locate_bench.py``); the two passes
+below close much of that gap, not all of it (small icons 20 of 24, rows of a list by their text less
+than 70%).
 
 The model sees the picture with its longer side at most 448 px, so in a large window a small
-target is a few pixels. ``region`` narrows the picture to a part of the window first. The part is
+target is a few pixels. So when the picture (or the region) is larger than that, it takes two
+passes: the whole picture scaled down finds a candidate, then a 448 x 448 crop of the original
+pixels around it, seen unscaled, gives the point (``fine_box``; moved inside the window's part of
+the picture near an edge, never into the rulers). Offline on a GB10 GPU this hit 166 of 166 targets
+against 154 for one pass, the 21 px high Delete everything button 20 of 20 against 8, and did not
+swap the adjacent Approve and Reject buttons; a call took about 177 ms against 72, with the same
+memory. A larger single input side is not used: at 672 px every Approve went to the Reject beside
+it. The fine pass's score is the answer's; a coarse point below ``MIN_SCORE`` takes no second pass.
+``watch_and_click`` and the area mode call the model once (``locate_with``): their pictures are small
+regions, seen at their own pixels already. ``region`` narrows the picture to a part of the window first. The part is
 seen at its own pixels, scaled down only when its longer side is over 448 px (never up): a target
 keeps its size, and a region of up to about 448 x 320 px costs no more than the whole picture.
 A region must be at least 112 px (4 image tokens) each way: the score says "nothing" when the
@@ -83,6 +94,7 @@ TOOL_SCHEMA = {
 MIN_SCORE = 0.1  # a floor for "nothing stands out" (an even spread scores 0), not a test that the target is there
 LOW_SCORE = 0.5  # below it, without a region, the answer suggests a region around the candidate
 SCORE_SETTING = "OPENSKYDIVE_LOCATE_MIN_SCORE"
+FINE_SIDE = 448  # the model's input side (gui_actor.SIDE): a crop this size is seen at its own pixels
 MIN_REGION = 112  # px: 4 image tokens, so a target can be less than half of what the model sees
 # Limits, so that no call of locate waits for ever. A timed-out driver call answers as a failed one; the
 # model's thread cannot be stopped (by its limit or by a stop), so until it ends later calls answer "Not available:
@@ -92,14 +104,15 @@ MODEL_TIMEOUT = 60.0  # one inference on a loaded model: measured 0.07 s (GB10) 
 LOAD_TIMEOUT = 300.0  # the call that also loads the model: measured 10 to 30 s, plus hashing the files once
 TOOL_DESCRIPTION = (
     "Find a described target in an app's window with a local vision model, from a fresh picture of the "
-    "window, in about 1 s once the model is loaded (two reads of the window and the model; the first call also "
-    "loads it, which takes seconds). Answers "
+    "window, in about 1 s on a GPU once the model is loaded, a few seconds on a CPU (two reads of the window and "
+    "two passes of the model in a large window; the first call also loads it, which takes seconds). Answers "
     "with a point in that picture's pixels, which computer.app(...).click(at=(x, y)) and run_plan's `at` take "
     "as they are, or 'not found' when nothing stands out. The point is a candidate: what looks most like the "
     "description, given even when it is not there. The answer says what text the picture shows under it, or that "
     "it could not check. Use it for "
-    "things the app's tree does not name well (icons, stars, canvas items). For a small target in a large "
-    "window, give `region` around where it should be from the start: in the whole picture it is often missed. "
+    "things the app's tree does not name well (icons, stars, canvas items). In a large window it looks twice: the "
+    "whole picture scaled down, then the original pixels around that candidate. Among many similar small items "
+    "(rows of a list, a palette) it can still pick the wrong one: give `region` around where it should be. "
     "It clicks nothing."
 )
 PROMPT_SECTION = """
@@ -111,9 +124,10 @@ picture's pixels, and a name that keeps that point (`osd_locate_N`): click it as
 says "not found", it gives no point: do not click anything for it. Its point is a candidate: what looks most
 like the target, given even when it is not there. The answer says what text the picture shows under the point (or that it could not
 check): if that is not your target, do not click it.
-For a small target in a large window, pass `region=[x0, y0, x1, y1]` around where it should be from the first
-call, a few times the target's size each way (at least 112 px; it is seen at its own pixels, up to 448): in the
-whole picture a small target is often missed. Prefer an
+In a large window it looks twice by itself: the whole picture scaled down, then the original pixels around
+that candidate. Among many similar small items (rows of a list, a palette), pass `region=[x0, y0, x1, y1]` around
+where the target should be, a few times its size each way (at least 112 px; it is seen at its own pixels, up to
+448): it can pick the wrong one of them otherwise. Prefer an
 element number from the tree when the tree names the target. When it does not (icons, small swatches, canvas
 items), call locate rather than estimating the point from a screenshot yourself.
 """
@@ -186,6 +200,24 @@ class Locate:
                          "long. Try again in a while, or go on without it.", frame=frame, record=record)
         point = await locate_with(self._backend, image, target, self._limited, record)
         record["model_ms"] = round((self._clock() - started) * 1000, 1)
+        # The model saw the picture (rulers included) scaled down: look again at the original pixels around its
+        # point, inside the window's part only, never on the rulers.
+        bounds = frame.content if region is None else image.size
+        if not isinstance(point, str) and max(image.size) > FINE_SIDE and point.confidence >= self._min_score:
+            crop = fine_box(point.x, point.y, *bounds)
+            record["passes"] = 2
+            started = self._clock()
+            fine_record: dict = {}
+            fine = await locate_with(self._backend, image.crop(crop), target, self._limited, fine_record)
+            record["fine_ms"] = round((self._clock() - started) * 1000, 1)
+            if isinstance(fine, str):
+                record.update(result=fine_record.get("result"), fine_error=fine_record.get("error"))
+                point = fine
+            else:
+                moved = Located(fine.x + crop[0], fine.y + crop[1], fine.confidence)
+                # How far the fine pass moved the point: large shifts (another button?) show in the run log.
+                record["fine_shift"] = [round(moved.x - point.x), round(moved.y - point.y)]
+                point = moved
         if isinstance(point, str):
             return Found(point, frame=frame, record=record)
         point = Located(point.x + offset[0], point.y + offset[1], point.confidence)
@@ -320,6 +352,18 @@ def _box(region: list, frame: Frame) -> tuple[int, int, int, int] | str:
         return (f"`region` must be at least {MIN_REGION} px each way inside the picture "
                 f"({frame.width}x{frame.height} px)")
     return x0, y0, x1, y1
+
+
+def fine_box(x: float, y: float, width: int, height: int, side: int = FINE_SIDE) -> tuple[int, int, int, int]:
+    """The fine pass's crop: ``side`` x ``side`` px centred on (x, y), moved inside ``width`` x ``height``.
+
+    Shifted, never shrunk, near an edge, so the model always sees ``side`` px of picture (no padding); a picture
+    narrower than ``side`` one way is taken whole that way.
+    """
+    w, h = min(side, width), min(side, height)
+    x0 = min(max(0, round(x - w / 2)), width - w)
+    y0 = min(max(0, round(y - h / 2)), height - h)
+    return x0, y0, x0 + w, y0 + h
 
 
 def min_score(env) -> float:
