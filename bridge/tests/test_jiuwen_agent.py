@@ -6,7 +6,7 @@ import time
 import pytest
 
 from openskydive_bridge import __main__ as bridge_main
-from openskydive_bridge.jiuwen_agent import JiuwenAgent, area_possible, chosen, driver_env, with_driver_env
+from openskydive_bridge.jiuwen_agent import STEERED_NOTE, JiuwenAgent, area_possible, chosen, driver_env, with_driver_env
 from openskydive_bridge.real_agent import RealAgent, screen
 
 from .jiuwen_stand_ins import Connection, ScriptedModel, text_reply, tool_reply
@@ -494,19 +494,25 @@ async def test_a_new_instruction_mid_plan_stops_it_and_is_read_at_the_next_model
     ])
     connection = Connection(CalculatorDriver())
     agent = _agent(model, connection)
-    taken = []
+    taken, kinds = [], []
 
     async def steer_at_eight(title, code, **kwargs):
         if title == "Press 8":
             taken.append(agent.steer("Use 9 instead"))
+            assert "steer_read" not in kinds
         return None
 
+    def heard(kind, data):
+        # The app is told the instruction was read only when the model call that reads it is made.
+        kinds.append(f"{kind}@{len(model.requests)}" if kind == "steer_read" else kind)
+
     try:
-        answer = await agent.run("Type 789", "s1", lambda kind, data: None, steer_at_eight)
+        answer = await agent.run("Type 789", "s1", heard, steer_at_eight)
     finally:
         await agent.close()
         model.close()
     assert taken == [True] and answer == "Using 9 now."
+    assert [kind for kind in kinds if kind.startswith("steer_read")] == ["steer_read@1"]
     # Press 8 was being asked about when the instruction came: it does not run (review 1, item 8).
     assert _acts(connection) == ['computer.app("Calculator").element(9).click()']
     first, second = (_messages(request) for request in model.requests)
@@ -725,6 +731,36 @@ async def test_a_computer_use_call_after_a_new_instruction_is_not_run_or_asked_a
     assert asked == ["Press 7"] and "new instruction" in note
 
 
+async def test_a_question_withdrawn_by_a_new_instruction_tells_the_model_of_the_instruction():
+    """The bridge answers an open question no when a new instruction comes (Confirmations.withdraw): the model
+    reads that the call did not run because of the instruction, not that you said no."""
+    agent = JiuwenAgent({})
+
+    from openskydive_bridge.authorizer import NOT_RUN
+
+    async def withdrawn(title, code, **options):
+        agent._steering.push("make it 20 instead")
+        return NOT_RUN["act"]
+
+    agent._authorize = withdrawn
+    agent._steering.started()
+    assert await agent._gated("Send the reply", "app.element(5).click()") == STEERED_NOTE
+
+
+async def test_another_reason_a_call_did_not_run_stands_after_a_new_instruction():
+    """Private mode's note, say: the call was never going to run, and the model is told why."""
+    agent = JiuwenAgent({})
+    outside = "Not run: only TextEdit may be used in this task."
+
+    async def out_of_scope(title, code, **options):
+        agent._steering.push("make it 20 instead")
+        return outside
+
+    agent._authorize = out_of_scope
+    agent._steering.started()
+    assert await agent._gated("Click in Mail", 'computer.app("Mail").element(5).click()') == outside
+
+
 async def test_computer_use_code_that_calls_an_own_tool_is_not_run_or_asked_about():
     """(desktop 12-18) The model wrote computer.app("Google Chrome").watch_and_click(...) in computer_use code;
     the driver failed it in 5 ms with no word on what to do. Now it is not run, and the model is told to call the
@@ -910,3 +946,26 @@ def test_the_agents_gate_takes_every_option_the_authorizer_takes():
                 if parameter.kind is inspect.Parameter.KEYWORD_ONLY}
 
     assert options(JiuwenAgent._gated) == options(Authorizer.__call__)  # noqa: SLF001
+
+
+async def test_once_the_run_has_read_its_last_instruction_it_takes_no_more(monkeypatch):
+    """After its last turn, the run clears the worker before it answers: words sent meanwhile are not taken (the
+    app gives them back) instead of being said to be taken and then lost."""
+    agent = JiuwenAgent({})
+    agent._agent = object()  # built
+    turns, late = [], []
+
+    async def turn(self, query, conversation_id, on_event, authorize):
+        turns.append(query)
+        if len(turns) == 1:
+            assert agent.steer("make it 20 instead")  # after the last model call: run as the next turn
+        return "old answer"
+
+    async def clears():
+        late.append(agent.steer("and save it"))
+
+    monkeypatch.setattr(RealAgent, "run", turn)
+    monkeypatch.setattr(agent._worker, "clear", clears)
+    await agent.run("make it 30", "c1", lambda kind, data: None, None)
+    assert turns == ["make it 30", "make it 20 instead"]
+    assert late == [False]

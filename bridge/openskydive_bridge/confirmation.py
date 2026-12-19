@@ -57,12 +57,17 @@ def allow_label(title: str) -> str:
     return verb.capitalize() if verb else PLAIN_ALLOW
 
 
+# What the model is told of a call a new instruction withdrew, in every mode: not run, and why.
+STEERED_NOTE = "Not run: the user gave a new instruction, which comes next. Read it before acting again."
+
+
 class Confirmations:
     """Open questions, each waiting for the answer that carries its id."""
 
     def __init__(self):
         self._ids = count(1)
         self._open: dict[str, asyncio.Future[bool]] = {}
+        self.withdrawals = 0  # how many times questions were withdrawn, asked or not yet (``withdraw``)
 
     def open(self) -> tuple[str, "asyncio.Future[bool]"]:
         request_id = f"c{next(self._ids)}"
@@ -75,6 +80,17 @@ class Confirmations:
     def waiting(self) -> bool:
         """Whether a question is on screen now."""
         return bool(self._open)
+
+    def withdraw(self) -> int:
+        """Answer every open question no: what it asked about was planned for an instruction that changed.
+        How many there were; an answer that comes for one later does nothing. A call that began before this and
+        has not run yet (one waiting out a pause, before or after its question) is not asked about or run either
+        (``withdrawals``, read by the Authorizer)."""
+        self.withdrawals += 1
+        open_now = [pending for pending in self._open.values() if not pending.done()]
+        for pending in open_now:
+            pending.set_result(False)
+        return len(open_now)
 
     def answer(self, request_id: str, allow: bool) -> None:
         pending = self._open.get(request_id)

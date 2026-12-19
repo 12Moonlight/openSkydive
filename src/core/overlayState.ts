@@ -1,4 +1,4 @@
-import { isPreviewDataUrl, isScreenText, isTarget, type AgentEvent, type Mode } from "./protocol";
+import { isPreviewDataUrl, isScreenText, isTarget, type AgentEvent, type Mode, type SteerState } from "./protocol";
 import type { Settings } from "../settings/api";
 
 export type Phase =
@@ -17,6 +17,17 @@ export interface StepRecord {
   n: number;
   title: string;
   dry: boolean;
+}
+
+/**
+ * A new instruction typed while the task runs: `sending` until the bridge answers, then as the bridge said (see the
+ * `steer` event), or `ended` when the task ended first and the words are given back. `after` is how many steps had
+ * come when the agent read it, so it shows in its place among them; `null` until then.
+ */
+export interface Steering {
+  text: string;
+  state: "sending" | SteerState | "ended";
+  after: number | null;
 }
 
 export interface GuideMark {
@@ -127,6 +138,9 @@ export interface OverlayState {
   request: string;
   /** True when the request continues the previous task's conversation. */
   followUp: boolean;
+  /** The last new instruction typed while this task runs, and those the agent took, in order. */
+  steering: Steering | null;
+  instructions: Steering[];
   /** What is in the input: typed, or heard so far. */
   draft: string;
   step: StepRecord | null;
@@ -170,6 +184,8 @@ export type UiAction =
   | { type: "ui/open" }
   | { type: "ui/close" }
   | { type: "ui/submit"; task: string; text: string; at: number }
+  /** A new instruction for the task that runs, typed while it works. */
+  | { type: "ui/steer"; text: string }
   | { type: "ui/stop" }
   | { type: "ui/dismiss" }
   | { type: "ui/toggleMic" }
@@ -201,6 +217,8 @@ export function initialState(preferences: Preferences = {}): OverlayState {
     task: null,
     request: "",
     followUp: false,
+    steering: null,
+    instructions: [],
     draft: "",
     step: null,
     steps: [],
@@ -242,7 +260,7 @@ function submit(state: OverlayState, action: Extract<UiAction, { type: "ui/submi
     return { ...toIdle(state), phase: "failed", request: text, message: PICK_APP, detail };
   }
   const followUp = state.task !== null;
-  const turns = followUp ? [...state.turns, { request: state.request, summary: state.message }] : [];
+  const turns = followUp ? [...state.turns, { request: adoptedRequest(state), summary: state.message }] : [];
   return {
     ...toIdle(state),
     phase: "thinking",
@@ -253,6 +271,74 @@ function submit(state: OverlayState, action: Extract<UiAction, { type: "ui/submi
     startedAt: action.at,
     shared: sharing.kind === "app" ? sharing.app : null,
   };
+}
+
+/** A guide the agent has finished explaining, its pointers still on screen while the person goes through them. */
+const guideFinished = (state: OverlayState): boolean => state.phase === "guiding" && state.message !== "";
+
+/**
+ * Whether a new instruction can be typed now: the agent still works on the task and the bar is not letting clicks
+ * through. Not for a guide the agent has finished: nothing would read it.
+ */
+export const takesSteering = (state: OverlayState): boolean =>
+  isRunning(state.phase) && state.hands === null && !guideFinished(state);
+
+/**
+ * What the task was asked, with the changes the agent read while it ran: what a retry runs, what a follow-up
+ * recalls and what the history keeps. A change it never read is not in it (it was given back).
+ */
+export function adoptedRequest(state: OverlayState): string {
+  const read = state.instructions.filter((given) => given.state === "read").map((given) => given.text);
+  return [state.request, ...read.map((text) => `Changed while it ran: ${text}`)].join("\n\n");
+}
+
+function steer(state: OverlayState, typed: string): OverlayState {
+  const text = typed.trim();
+  // One at a time: the next waits until the bridge has answered for this one.
+  if (!takesSteering(state) || text === "" || state.steering?.state === "sending") return state;
+  return { ...state, steering: { text, state: "sending", after: null } };
+}
+
+/**
+ * The bridge's answer to a new instruction. Once taken, a question that was open is gone: the bridge answered it no
+ * for the agent to plan again, so its Allow can no longer be pressed. A pause stays as it was.
+ */
+function steered(state: OverlayState, said: SteerState): OverlayState {
+  const { steering } = state;
+  if (said === "read") {
+    // The agent reads every instruction it has taken at once, before its next step.
+    if (!state.instructions.some((given) => given.after === null)) return state;
+    const after = state.steps.length;
+    const instructions = state.instructions.map((given) => (given.after === null ? { ...given, state: said, after } : given));
+    const last = steering?.state === "taken" ? { ...steering, state: said, after } : steering;
+    return { ...state, steering: last, instructions };
+  }
+  if (steering === null || steering.state !== "sending") return state;
+  const answered = { ...steering, state: said };
+  if (said === "not_taken") return { ...state, steering: answered };
+  const next = { ...state, steering: answered, instructions: [...state.instructions, answered] };
+  if (state.phase === "confirm") return { ...next, phase: "thinking" };
+  // The pointers were for the old instruction: they go, and the agent's new ones take their place.
+  if (state.phase === "guiding") return { ...next, phase: "thinking", guide: null, guides: [], guideIndex: 0 };
+  if (state.phase === "paused" && state.resumeTo === "confirm") return { ...next, resumeTo: "thinking" };
+  if (state.phase === "paused" && state.resumeTo === "guiding") {
+    return { ...next, resumeTo: "thinking", guide: null, guides: [], guideIndex: 0 };
+  }
+  return next;
+}
+
+/**
+ * The task ended before new words reached the agent: before the bridge answered for them, or taken but never read.
+ * They are given back, to send as a follow-up, and are not among the changes the task was run with.
+ */
+function unsent(state: OverlayState): OverlayState {
+  if (isRunning(state.phase)) return state;
+  const unread = state.instructions.filter((given) => given.after === null);
+  const sending = state.steering?.state === "sending" ? [state.steering] : [];
+  const back = [...unread, ...sending].map((given) => given.text);
+  if (back.length === 0) return state;
+  const instructions = state.instructions.filter((given) => given.after !== null);
+  return { ...state, instructions, steering: { text: back.join(" "), state: "ended", after: null } };
 }
 
 /** True once no more pointers can come: the known total is shown, or the agent has finished. */
@@ -296,6 +382,8 @@ function reduceUi(state: OverlayState, action: UiAction): OverlayState {
       return { ...state, ...action.chosen };
     case "ui/submit":
       return submit(state, action);
+    case "ui/steer":
+      return steer(state, action.text);
     case "ui/stop":
     case "ui/dismiss":
       return toIdle(state);
@@ -413,12 +501,14 @@ function reduceTaskEvent(state: OverlayState, event: Exclude<AgentEvent, { type:
     case "keys":
     case "hands":
       return state;
+    case "steer":
+      return steered(state, event.state);
     case "undone":
       return { ...state, phase: "undone", message: event.summary };
     case "done":
-      return finish(state, event.summary);
+      return unsent(finish(state, event.summary));
     case "failed":
-      return { ...state, phase: "failed", message: event.reason, detail: event.detail, guide: null, confirm: null };
+      return unsent({ ...state, phase: "failed", message: event.reason, detail: event.detail, guide: null, confirm: null });
     case "stopped":
       return toIdle(state);
   }

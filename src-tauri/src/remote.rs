@@ -177,13 +177,28 @@ pub fn for_remote(line: &str, own: impl Fn(&str) -> bool) -> Option<String> {
     Some(Value::Object(sent).to_string())
 }
 
-/// The task a command line from the overlay starts or continues (`start`, `drive` or `follow_up`), if any.
+/// The task a command line from the overlay starts or continues (`start`, `drive` or `follow_up`), if any. Words
+/// typed while the task runs (a `follow_up` with `"steer": true`) take it up only once the agent took them: the
+/// bridge's `steer` event, `taken` (`RemoteHub::relay`).
 pub fn task_taken_up(line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
     if !["start", "drive", "follow_up"].contains(&value.get("type")?.as_str()?) {
         return None;
     }
+    if value.get("steer").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     value.get("task")?.as_str().map(str::to_string)
+}
+
+/// The task of a bridge line saying the agent took the person's new words for it (`steer`, `taken`).
+fn steered(line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value.get("dir").and_then(Value::as_str) != Some("event") {
+        return None;
+    }
+    let taken = value.get("type")?.as_str()? == "steer" && value.get("state")?.as_str()? == "taken";
+    taken.then(|| value.get("task")?.as_str().map(str::to_string)).flatten()
 }
 
 const MODES: [&str; 3] = ["act", "dry", "guide"];
@@ -467,6 +482,9 @@ impl RemoteHub {
 
     /// Sends a line from the bridge to every client as `for_remote` makes it, and nothing when it makes none.
     pub fn relay(&self, line: &str) {
+        if let Some(task) = steered(line) {
+            self.started(&task, false); // the person's words now steer it: it is theirs
+        }
         let sent = {
             let own = self.own.lock().unwrap();
             for_remote(line, |task| own.iter().any(|known| known == task))
@@ -653,6 +671,8 @@ mod tests {
                 format!(r#"{{"dir":"event","type":"hands","task":"{task}","state":"free","agreement":"a1"}}"#),
                 format!(r#"{{"dir":"event","type":"undone","task":"{task}","summary":"Moved 3 files back"}}"#),
                 format!(r#"{{"dir":"event","type":"steer","task":"{task}","state":"taken"}}"#),
+                format!(r#"{{"dir":"event","type":"steer","task":"{task}","state":"read"}}"#),
+                format!(r#"{{"dir":"event","type":"steer","task":"{task}","state":"not_taken"}}"#),
                 format!(r#"{{"dir":"reply","type":"step","task":"{task}","id":"s1","content":[]}}"#),
                 format!(r#"{{"type":"confirm","task":"{task}","question":"Send?"}}"#),
             ] {
@@ -720,6 +740,51 @@ mod tests {
                 serde_json::json!({"dir":"event","type":"done","task":"t1"}),
             ]
         );
+    }
+
+    #[test]
+    fn words_typed_into_a_remote_task_make_it_the_persons_only_once_the_agent_took_them() {
+        let hub = RemoteHub::start("secret".into(), |_, _| {}).unwrap();
+        let (_stream, mut reader) = connect(hub.port(), "secret");
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        let typed = r#"{"dir":"command","type":"follow_up","task":"t1","text":"Not 30","steer":true}"#;
+        assert_eq!(task_taken_up(typed), None);
+        let step = |n: u32| format!(r#"{{"dir":"event","type":"step","task":"t1","n":{n},"title":"Reply to Mara","dry":false}}"#);
+        hub.started("t1", true);
+        hub.relay(r#"{"dir":"event","type":"steer","task":"t1","state":"not_taken"}"#);
+        hub.relay(&step(1));
+        hub.relay(r#"{"dir":"event","type":"steer","task":"t1","state":"taken"}"#);
+        hub.relay(&step(2));
+        hub.relay(r#"{"dir":"event","type":"done","task":"t1","summary":"Sent it"}"#);
+        let mut lines = Vec::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            lines.push(serde_json::from_str::<Value>(line.trim()).unwrap());
+        }
+        assert_eq!(
+            lines,
+            [
+                serde_json::json!({"dir":"event","type":"step","task":"t1","n":1,"title":"Reply to Mara","dry":false}),
+                serde_json::json!({"dir":"event","type":"done","task":"t1"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_steer_event_from_the_bridge_says_the_agent_took_the_words() {
+        assert_eq!(steered(r#"{"dir":"event","type":"steer","task":"t1","state":"taken"}"#).as_deref(), Some("t1"));
+        for line in [
+            r#"{"dir":"command","type":"steer","task":"t1","state":"taken"}"#,
+            r#"{"dir":"reply","type":"steer","task":"t1","state":"taken"}"#,
+            r#"{"type":"steer","task":"t1","state":"taken"}"#,
+            r#"{"dir":"event","type":"steer","task":"t1","state":"read"}"#,
+            r#"{"dir":"event","type":"steer","task":"t1","state":"not_taken"}"#,
+            "not json",
+        ] {
+            assert_eq!(steered(line), None, "{line}");
+        }
     }
 
     #[test]

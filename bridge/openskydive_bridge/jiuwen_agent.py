@@ -28,6 +28,7 @@ from typing import Any
 from .agent_choice import AGENT_VARIABLE, CHOICE, CLASSIC, DEFAULT_CHOICES, chosen  # noqa: F401 - used by __main__ and tests
 from .model_config import from_env
 from . import driver_patches
+from .confirmation import STEERED_NOTE
 from .openjiuwen_shapes import AgentFailed
 from .plan_runner import HELD, Held, PlanState, Reply
 from .plan_steps import PROMPT_SECTION
@@ -40,8 +41,6 @@ NAME = "openskydive_agent"
 DESCRIPTION = "Operates desktop applications for the user through their user interfaces."
 # How long a stop waits for the framework to wind its loop down before the cancellation alone ends it.
 ABORT_WAIT = 0.5
-# What a computer_use call of a reply gets in place of running once the user gave a new instruction.
-STEERED_NOTE = "Not run: the user gave a new instruction, which comes next. Read it before acting again."
 # How long one driver call of a plan may take; the bridge's question before it is not counted.
 DRIVER_TIMEOUT = 120.0
 
@@ -157,6 +156,7 @@ class JiuwenAgent(RealAgent):
         try:
             # Taken from the start: a follow-up during the build is this run's next instruction, not a new task.
             self._steering.started()
+            self._steering.on_read = lambda: on_event("steer_read", {})
             if self._agent is None:
                 started = log.now()
                 await self._built()  # off the event loop: a pause or a stop during it is heard (RealAgent._built)
@@ -178,11 +178,12 @@ class JiuwenAgent(RealAgent):
         finally:
             self._runs -= 1
             self._task_going = False
+            self._steering.ended()  # before clearing up: words sent from here on are not taken, and given back
+            self._steering.on_read = lambda: None
             if result == "stopped":
                 self._worker.clear_soon()
             elif result != "answered":
                 await self._worker.clear()
-            self._steering.ended()
             log.mark("run_ended", result=result)
             self._run_log = RunLog.off()
 
@@ -298,8 +299,9 @@ class JiuwenAgent(RealAgent):
                     (("repeat", repeat), ("preview", preview), ("screen_text", screen_text), ("target", target))
                     if value is not None}
         note = await self._authorize(title, code, **options)
-        # An instruction that came while the call was asked about is read before the call runs.
-        return STEERED_NOTE if note is None and self.steered() else note
+        # An instruction that came while the call was asked about is read before the call runs. A question it
+        # withdrew answers no; the model is told why: a new instruction, not your no. Any other reason stands.
+        return STEERED_NOTE if self.steered() and _no_or_none(note) else note
 
 
     async def _looked(self, title: str, code: str) -> str | None:
@@ -317,7 +319,14 @@ class JiuwenAgent(RealAgent):
             return STEERED_NOTE
         may_look = self._part("may_look", None)
         note = await may_look(code) if may_look is not None else await self._authorize(title, code)
-        return STEERED_NOTE if note is None and self.steered() else note
+        return STEERED_NOTE if self.steered() and _no_or_none(note) else note
+
+
+def _no_or_none(note: str | None) -> bool:
+    """The call may run, or the answer was no (Skip, or a question a new instruction withdrew)."""
+    from .authorizer import NOT_RUN
+
+    return note is None or note == NOT_RUN["act"]
 
 
 class ToolkitDesktop:

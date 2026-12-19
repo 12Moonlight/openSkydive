@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canAllow, chosenIn, initialState, partsToSee, preferencesIn, reduce, type OverlayInput, type OverlayState, type Sharing } from "../src/core/overlayState";
+import { adoptedRequest, canAllow, chosenIn, initialState, partsToSee, preferencesIn, reduce, takesSteering, type OverlayInput, type OverlayState, type Sharing } from "../src/core/overlayState";
 
 const run = (inputs: OverlayInput[], from: OverlayState = initialState()): OverlayState =>
   inputs.reduce(reduce, from);
@@ -655,5 +655,237 @@ describe("an area agreement, while the bar lets clicks through", () => {
   it("keeps the core's notice when the bar could not be made clickable again", () => {
     const state = run([busy, { ...free, notice: "openSkydive could not be made clickable again" }], working());
     expect(state).toMatchObject({ hands: null, handsNotice: "openSkydive could not be made clickable again" });
+  });
+});
+
+describe("changing course while the task works", () => {
+  const working = (): OverlayState =>
+    reduce(submitted(), { type: "step", task: "t1", n: 1, title: "Typing 30", dry: false });
+  const asked = (): OverlayState =>
+    reduce(working(), { type: "confirm", task: "t1", id: "c1", question: "Send the reply?", allow: "Send" });
+
+  it("takes new words while the task runs, without starting a new task", () => {
+    const state = reduce(working(), { type: "ui/steer", text: "  Not 30, make it 20 " });
+    expect(state).toMatchObject({ phase: "working", task: "t1", request: "Export this report" });
+    expect(state.steering).toEqual({ text: "Not 30, make it 20", state: "sending", after: null });
+  });
+
+  it("takes none while the bar lets the agent's clicks through", () => {
+    const busy = reduce(working(), { type: "hands", task: "t1", state: "busy", agreement: "a1" });
+    expect(reduce(busy, { type: "ui/steer", text: "Not 30" })).toBe(busy);
+  });
+
+  it("takes none while no task runs, nor empty words", () => {
+    const done = reduce(working(), { type: "done", task: "t1", summary: "ok", steps: 1 });
+    expect(reduce(done, { type: "ui/steer", text: "Not 30" })).toBe(done);
+    const state = working();
+    expect(reduce(state, { type: "ui/steer", text: "  " })).toBe(state);
+  });
+
+  it("withdraws the open question once the agent takes the new words: it can no longer be allowed", () => {
+    const state = run(
+      [
+        { type: "ui/steer", text: "Not 30, make it 20" },
+        { type: "steer", task: "t1", state: "taken" },
+      ],
+      asked(),
+    );
+    expect(state).toMatchObject({ phase: "thinking", confirm: null, steering: { state: "taken" } });
+    expect(canAllow(state)).toBe(false);
+    expect(reduce(state, { type: "ui/answer", allow: true })).toBe(state);
+  });
+
+  it("keeps the question while the words are on their way, and when the agent cannot take them", () => {
+    const sending = reduce(asked(), { type: "ui/steer", text: "Not 30" });
+    expect(sending).toMatchObject({ phase: "confirm", confirm: { id: "c1" } });
+    const refused = reduce(sending, { type: "steer", task: "t1", state: "not_taken" });
+    expect(refused).toMatchObject({ phase: "confirm", confirm: { id: "c1" }, steering: { state: "not_taken" } });
+    expect(refused.instructions).toEqual([]);
+  });
+
+  it("stays paused: new words do not resume, and a question paused on is withdrawn", () => {
+    const paused = reduce(asked(), { type: "paused", task: "t1", reason: "Paused", resumable: true });
+    const state = run(
+      [
+        { type: "ui/steer", text: "Not 30" },
+        { type: "steer", task: "t1", state: "taken" },
+      ],
+      paused,
+    );
+    expect(state).toMatchObject({ phase: "paused", resumeTo: "thinking", confirm: null });
+    expect(reduce(state, { type: "resumed", task: "t1" }).phase).toBe("thinking");
+  });
+
+  it("puts each instruction the agent read after the steps that came before it", () => {
+    const state = run(
+      [
+        { type: "ui/steer", text: "Not 30, make it 20" },
+        { type: "steer", task: "t1", state: "taken" },
+        { type: "step", task: "t1", n: 2, title: "Clearing the field", dry: false },
+        { type: "steer", task: "t1", state: "read" },
+      ],
+      working(),
+    );
+    expect(state.steering).toMatchObject({ state: "read", after: 2 });
+    expect(state.instructions).toEqual([{ text: "Not 30, make it 20", state: "read", after: 2 }]);
+    expect(state.steps).toHaveLength(2); // the history counts steps, not instructions
+  });
+
+  it("ignores a steer event for another task, or with nothing sent", () => {
+    const state = working();
+    expect(reduce(state, { type: "steer", task: "t1", state: "taken" })).toBe(state);
+    const sending = reduce(state, { type: "ui/steer", text: "Not 30" });
+    expect(reduce(sending, { type: "steer", task: "t9", state: "taken" })).toBe(sending);
+  });
+
+  it("gives the words back when the task ends before the bridge answered, and shows nothing of a run after it", () => {
+    // (review of 462c7cf) The words raced the end of the run: the bridge's answer comes after done, and the
+    // overlay must not take the task as running again.
+    const state = run(
+      [
+        { type: "ui/steer", text: "Not 30" },
+        { type: "done", task: "t1", summary: "ok", steps: 1 },
+        { type: "steer", task: "t1", state: "not_taken" },
+        { type: "thinking", task: "t1" },
+        { type: "confirm", task: "t1", id: "c1", question: "Send?", allow: "Send" },
+      ],
+      working(),
+    );
+    expect(state).toMatchObject({ phase: "done", confirm: null, steering: { text: "Not 30", state: "ended" } });
+  });
+
+  it("takes one change at a time", () => {
+    const sending = reduce(working(), { type: "ui/steer", text: "Not 30" });
+    expect(reduce(sending, { type: "ui/steer", text: "Make it 20" })).toBe(sending);
+  });
+
+  it("shows two changes the agent read, in order", () => {
+    const state = run(
+      [
+        { type: "ui/steer", text: "Not 30" },
+        { type: "steer", task: "t1", state: "taken" },
+        { type: "ui/steer", text: "Make it 20" },
+        { type: "steer", task: "t1", state: "taken" },
+        { type: "steer", task: "t1", state: "read" },
+      ],
+      working(),
+    );
+    expect(state.instructions.map((given) => [given.text, given.after])).toEqual([
+      ["Not 30", 1],
+      ["Make it 20", 1],
+    ]);
+  });
+
+  it("forgets the instructions with the task", () => {
+    const state = run(
+      [
+        { type: "ui/steer", text: "Not 30" },
+        { type: "steer", task: "t1", state: "taken" },
+        { type: "ui/stop" },
+      ],
+      working(),
+    );
+    expect(state).toMatchObject({ steering: null, instructions: [] });
+  });
+
+  it("gives back words it took but had not read yet when the task ends, so they are not lost", () => {
+    const taken: OverlayInput[] = [
+      { type: "ui/steer", text: "Not 30" },
+      { type: "steer", task: "t1", state: "taken" },
+    ];
+    for (const end of [
+      { type: "done", task: "t1", summary: "Typed 30", steps: 1 },
+      { type: "failed", task: "t1", reason: "Timed out", detail: "" },
+    ] as const) {
+      const state = run([...taken, end], working());
+      expect(state.steering).toEqual({ text: "Not 30", state: "ended", after: null });
+      expect(state.instructions).toEqual([]);
+    }
+  });
+
+  it("keeps a change it read and gives back only the one it had not", () => {
+    const state = run(
+      [
+        { type: "ui/steer", text: "Not 30" },
+        { type: "steer", task: "t1", state: "taken" },
+        { type: "steer", task: "t1", state: "read" },
+        { type: "ui/steer", text: "Make it 20" },
+        { type: "steer", task: "t1", state: "taken" },
+        { type: "done", task: "t1", summary: "Typed 25", steps: 1 },
+      ],
+      working(),
+    );
+    expect(state.instructions.map((given) => given.text)).toEqual(["Not 30"]);
+    expect(state.steering).toMatchObject({ text: "Make it 20", state: "ended" });
+  });
+
+  it("drops the pointers of the old guide once the agent takes a new instruction", () => {
+    const mark = (n: number, title: string) =>
+      ({ type: "guide", task: "t1", n, total: 2, title, shape: "circle", x: 10, y: 20, w: 30, h: 40, label: `${n}` }) as const;
+    const guiding = run([mark(1, "Click Delete"), mark(2, "Confirm")], submitted("guide"));
+    const taken = run(
+      [
+        { type: "ui/steer", text: "Archive it instead" },
+        { type: "steer", task: "t1", state: "taken" },
+      ],
+      guiding,
+    );
+    expect(taken).toMatchObject({ phase: "thinking", guide: null, guides: [], guideIndex: 0 });
+    expect(reduce(taken, mark(1, "Click Archive"))).toMatchObject({ phase: "guiding", guide: { title: "Click Archive" } });
+  });
+
+  it("drops the old guide's pointers too when the words come while the guide is paused", () => {
+    const mark = { type: "guide", task: "t1", n: 1, total: 2, title: "Click Delete", shape: "circle", x: 1, y: 2, w: 3, h: 4, label: "1" } as const;
+    const paused = run([mark, { type: "paused", task: "t1", reason: "Paused", resumable: true }], submitted("guide"));
+    const taken = run(
+      [
+        { type: "ui/steer", text: "Archive it instead" },
+        { type: "steer", task: "t1", state: "taken" },
+      ],
+      paused,
+    );
+    expect(taken).toMatchObject({ phase: "paused", resumeTo: "thinking", guide: null, guides: [], guideIndex: 0 });
+    expect(reduce(taken, { type: "resumed", task: "t1" })).toMatchObject({ phase: "thinking", guide: null });
+  });
+
+  it("gives back several words as one line, with spaces", () => {
+    const state = run(
+      [
+        { type: "ui/steer", text: "Not 30" },
+        { type: "steer", task: "t1", state: "taken" },
+        { type: "ui/steer", text: "Make it 20" },
+        { type: "done", task: "t1", summary: "Typed 30", steps: 1 },
+      ],
+      working(),
+    );
+    expect(state.steering).toMatchObject({ text: "Not 30 Make it 20", state: "ended" });
+  });
+
+  it("takes no new instruction for a guide the agent has finished, while the person goes through it", () => {
+    const mark = { type: "guide", task: "t1", n: 1, total: 1, title: "Click Delete", shape: "circle", x: 1, y: 2, w: 3, h: 4, label: "1" } as const;
+    const live = run([mark], submitted("guide"));
+    expect(takesSteering(live)).toBe(true);
+    const finished = reduce(live, { type: "done", task: "t1", summary: "That's how", steps: 0 });
+    expect(finished.phase).toBe("guiding");
+    expect(takesSteering(finished)).toBe(false);
+    expect(reduce(finished, { type: "ui/steer", text: "Archive it" })).toBe(finished);
+  });
+
+  it("says what the task was asked with the changes the agent read, for a retry, a follow-up and the history", () => {
+    const state = run(
+      [
+        { type: "ui/steer", text: "Not 30, enter 20" },
+        { type: "steer", task: "t1", state: "taken" },
+        { type: "steer", task: "t1", state: "read" },
+        { type: "ui/steer", text: "Never mind" },
+        { type: "steer", task: "t1", state: "taken" },
+        { type: "failed", task: "t1", reason: "Timed out", detail: "" },
+      ],
+      working(),
+    );
+    expect(adoptedRequest(state)).toBe("Export this report\n\nChanged while it ran: Not 30, enter 20");
+    const next = reduce(state, { type: "ui/submit", task: "t2", text: "Now email it", at: 2_000 });
+    expect(next.turns).toEqual([{ request: adoptedRequest(state), summary: "Timed out" }]);
+    expect(adoptedRequest(submitted())).toBe("Export this report");
   });
 });
