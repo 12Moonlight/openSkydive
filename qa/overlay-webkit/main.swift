@@ -98,8 +98,19 @@ if useWindow {
 }
 
 var failures = 0
+
+/// The labels of `qa.buttons()`'s JSON, or nil when it is not a list of buttons, each with a label (the page threw,
+/// or gave "null", or a button without its label).
+func labels(_ json: String) -> [String]? {
+    guard let data = json.data(using: .utf8),
+          let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+    let found = list.compactMap { $0["label"] as? String }
+    return found.count == list.count ? found : nil
+}
 /// `expectAllow` nil: only recorded, not judged (a result that depends on timing offscreen).
-@MainActor func check(_ step: String, expectAllow: Bool?, note: String = "") async {
+/// `collapsed`: the panel is the pill, so no button is drawn and the read must be empty. Otherwise the question is
+/// drawn, so a read without Allow passes only when it shows the question's Skip: an empty read says nothing.
+@MainActor func check(_ step: String, expectAllow: Bool?, collapsed: Bool = false, note: String = "") async {
     // Allow may come a little later than the step (a part's wait, or timers a hidden page runs late): give it 2 s.
     if expectAllow == true {
         for _ in 0..<20 where !(await json("return qa.buttons()")).contains("\"label\":\"Allow\"") { await settle(100) }
@@ -109,15 +120,19 @@ var failures = 0
     let rects = await json("return qa.rects()")
     let counts = await json("return window.qaCounts")
     let hint = await json("return qa.hint()")
-    let hasAllow = buttons.contains("\"label\":\"Allow\"")
+    // A read that is not a list of buttons says nothing about Allow: it fails, whatever was expected.
+    let read = labels(buttons)
+    let hasAllow = read?.contains("Allow") ?? false
     // The scroll hint is never shown together with Allow.
     let hintWithAllow = hasAllow && hint.contains("\"shown\":true")
-    let ok = expectAllow.map { hasAllow == $0 && !hintWithAllow }
+    let drawnAsExpected = collapsed ? read?.isEmpty == true : expectAllow == true || read?.contains("Skip") == true
+    let ok = expectAllow.map { read != nil && hasAllow == $0 && !hintWithAllow && drawnAsExpected }
     if ok == false { failures += 1 }
     let shot = await snapshot(step)
     let verdict = ok.map { $0 ? "PASS" : "FAIL" } ?? "INFO"
     let expected = expectAllow.map { $0 ? "shown" : "absent" } ?? "either, see note"
-    print("[\(verdict)] \(step): Allow \(hasAllow ? "shown" : "absent") (expected \(expected)) \(note)")
+    let drawn = collapsed ? (read?.isEmpty == true ? ", no buttons" : ", buttons DRAWN") : expectAllow == false ? (read?.contains("Skip") == true ? ", Skip shown" : ", Skip MISSING") : ""
+    print("[\(verdict)] \(step): Allow \(read == nil ? "UNREADABLE" : hasAllow ? "shown" : "absent")\(drawn) (expected \(expected)) \(note)")
     print("    buttons=\(buttons)")
     print("    state=\(state)")
     print("    rects=\(rects)")
@@ -255,9 +270,12 @@ return c.toDataURL('image/png');
     // Judged on the buttons read in the same task as the event: by the time `check` reads them, the picture may have
     // loaded and the view's timer looked (100 ms), so that is only recorded.
     let atOnce = await ask(id: "c1", question: "'Allow clicks inside the outlined area of Ledger? At most 1 click, for 60 s.'", lines: 2)
-    let allowAtOnce = atOnce.contains("\"label\":\"Allow\"")
-    if allowAtOnce { failures += 1 }
-    print("[\(allowAtOnce ? "FAIL" : "PASS")] 1a-fits-right-after-confirm: Allow \(allowAtOnce ? "shown" : "absent") (expected absent) (buttons in the same task as the event: \(atOnce))")
+    // Passes only on a read that shows the question drawn (its Skip) and no Allow.
+    let atOnceRead = labels(atOnce)
+    let okAtOnce = atOnceRead.map { $0.contains("Skip") && !$0.contains("Allow") } ?? false
+    if !okAtOnce { failures += 1 }
+    let atOnceSaid = atOnceRead == nil ? "UNREADABLE" : atOnceRead!.contains("Allow") ? "shown" : "absent"
+    print("[\(okAtOnce ? "PASS" : "FAIL")] 1a-fits-right-after-confirm: Allow \(atOnceSaid) (expected absent, Skip shown) (buttons in the same task as the event: \(atOnce))")
     await check("1a-fits-right-after-confirm-later", expectAllow: nil, note: "(read after the event's task; timing offscreen)")
     await settle(800)
     await fitsCheck("1b-fits-after-load")
@@ -299,7 +317,7 @@ return c.toDataURL('image/png');
     await settle()
     let keyIntent = await json("return qa.allowKey()")
     let direct = await json("qa.handle({ type: 'answer', allow: true }); return qa.sent.filter(l => l.includes('\"answer\"') && l.includes('\"allow\":true'));")
-    await check("3a-collapsed", expectAllow: false, note: "(Cmd+Enter route gave \(keyIntent); allow answers sent so far: \(direct))")
+    await check("3a-collapsed", expectAllow: false, collapsed: true, note: "(Cmd+Enter route gave \(keyIntent); allow answers sent so far: \(direct))")
     _ = await js("qa.toggle(); return 0;")
     await check("3b-expanded-before-frame", expectAllow: false)
     await settle(800)
@@ -318,7 +336,7 @@ return c.toDataURL('image/png');
     await fitsCheck("3e-fits-before-collapse")
     _ = await js("qa.handle({ type: 'close' }); return 0;")
     await settle()
-    await check("3f-fits-collapsed", expectAllow: false, note: "(Cmd+Enter route gave \(await json("return qa.allowKey()")))")
+    await check("3f-fits-collapsed", expectAllow: false, collapsed: true, note: "(Cmd+Enter route gave \(await json("return qa.allowKey()")))")
     let reopened = await json("qa.toggle(); return [qa.state(), qa.buttons()];")
     print("    right after expand, same JS turn: \(reopened)")
     await settle(800)
