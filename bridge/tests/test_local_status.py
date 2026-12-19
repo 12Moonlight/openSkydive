@@ -101,6 +101,108 @@ def test_a_users_folder_after_a_scheme_with_no_host_a_colon_or_a_flag_is_still_l
 
 
 @pytest.mark.parametrize("said", [
+    r"C:\Users\Ann Smith and C:\Users\Bob Lee", r"in C:\Users\Ann Smith now and D:\Users\Bob Lee\x",
+    r"C:\Users\Ann Smith; C:\Users\Bob Lee\x", r"(C:\Users\Ann Smith\x) and (C:\Users\Bob Lee\y)",
+    r"\\srv\Users\Bob Lee\x",
+])
+def test_a_second_users_folder_on_the_line_is_left_out_too(said) -> None:
+    from openskydive_bridge.watch_area import _no_paths
+
+    for left in (without_paths(said, "/nobody"), without_paths(said, r"C:\Users\Ann Smith"), _no_paths(said)):
+        assert "Bob" not in left and "Lee" not in left and "Ann" not in left and "Smith" not in left, (said, left)
+
+
+@pytest.mark.parametrize("said", [
+    r"\\Alice-PC\Users\Bob Lee", r"cannot open \\Alice-PC\Users\Bob Lee now", r"\\Alice-PC\Users\Bob",
+    r"\\Alice-PC\Users\Bob Lee\notes.txt", r"\\Alice-PC/Users/Bob Lee", r"\\Alice-PC\Users\Bob Lee and \\Carol-PC\Users\Dan",
+    # "Users" further in: an administrative share, a long UNC path, a share's own folder, an IP address for the host.
+    r"\\Alice-PC\c$\Users\Bob Lee", r"\\?\UNC\Alice-PC\Users\Bob Lee", r"\\Alice-PC\share\sub\Users\Bob Lee",
+    r"\\10.0.0.5\Users\Bob Lee", r"\\10.0.0.5\c$\Users\Bob Lee\notes.txt",
+    # Then quotes or punctuation.
+    r'open "\\Alice-PC\c$\Users\Bob Lee" now', r"(\\Alice-PC\c$\Users\Bob Lee).", r"at \\Alice-PC\c$\Users\Bob Lee, then",
+    r"'\\Alice-PC\c$\Users\Bob Lee'",
+])
+def test_a_users_folder_on_a_unc_share_leaves_out_the_host_and_the_name(said) -> None:
+    from openskydive_bridge.watch_area import _no_paths
+
+    for left in (without_paths(said, "/nobody"), _no_paths(said)):
+        for word in ("Alice", "Bob", "Lee", "Carol", "Dan"):
+            assert word not in left, (said, left)
+
+
+@pytest.mark.parametrize("said", [
+    r"\\srv\Users\Ann Smith\OneDrive - Ann Smith\private.txt", r"\\srv\c$\Users\Ann Smith\Projects\ann smith\x.txt",
+    r"\\srv\Users\Ann Smith\My Files\Ann Smith 2024\x.txt", r"C:\Users\Ann Smith\OneDrive - Ann Smith\x",
+    r"open C:\Users\Ann Smith\OneDrive - Ann Smith\x.txt now", "/home/ann/ann-notes/x.txt",
+    "/Users/Ann Smith/Ann Smith Docs/x.pdf", r"C:\Users\Ann Smith\x.txt and D:\Backup\Ann Smith\y.txt",
+])
+def test_a_users_name_again_further_along_the_path_or_line_is_left_out_too(said) -> None:
+    from openskydive_bridge.watch_area import _no_paths
+
+    for left in (without_paths(said, "/nobody"), without_paths(said, r"C:\Users\Ann Smith"), _no_paths(said)):
+        assert "ann" not in left.lower() and "smith" not in left.lower(), (said, left)
+
+
+@pytest.mark.parametrize(("said", "kept"), [
+    (r"/home/c/x; C:\Windows\System32\drivers\etc\hosts", "Windows"),
+    (r"/home/d/x failed; also D:\ProgramData\secret dir\y.log", "ProgramData"),
+])
+def test_a_one_letter_user_name_leaves_a_drive_path_to_its_own_rule(said, kept) -> None:
+    # The name "c" is not a drive letter: "C:\..." further on is still a path, and its folders go.
+    from openskydive_bridge.watch_area import _no_paths
+
+    for left in (without_paths(said, "/nobody"), _no_paths(said)):
+        assert kept not in left and "~:" not in left, (said, left)
+
+
+@pytest.mark.parametrize("said", [
+    "file:///Users/Ann Smith/OneDrive - Ann Smith/x.txt", "smb://srv/home/Ann Smith/Ann Smith Docs/x",
+    r"see https://h/x;C:\Users\Ann Smith\Ann Smith-secret\y", r"copy C:\Users\Ann Smith to D:\Backup\Ann Smith\2024",
+])
+def test_a_name_in_a_url_or_before_another_path_is_left_out_again_further_on(said) -> None:
+    # Better too much left out than a name let through: every user folder's name counts, in a URL or not.
+    from openskydive_bridge.watch_area import _no_paths
+
+    for left in (without_paths(said, "/nobody"), _no_paths(said)):
+        assert "ann" not in left.lower() and "smith" not in left.lower(), (said, left)
+
+
+@pytest.mark.parametrize("said", [
+    "see https://h/" * 7000 + "x /home/ann/y",
+    r"\\a\b c" * 15000,
+    r"C:\Users\a b c " * 7000,
+    "/home/ann/x " * 9000,
+    "https://h/Users/ann/" * 5000,
+])
+def test_a_long_text_is_scrubbed_in_well_under_a_second(said) -> None:
+    import time
+
+    from openskydive_bridge.watch_area import _no_paths
+
+    assert len(said) >= 64_000
+    for scrub in (lambda text: without_paths(text, "/nobody"), _no_paths):
+        began = time.monotonic()
+        scrub(said[:100_000])
+        assert time.monotonic() - began < 1.0, said[:40]
+
+
+def test_this_machines_home_name_again_further_along_is_left_out_too() -> None:
+    left = without_paths(r"C:\Users\Ann Smith\OneDrive - Ann Smith\x.txt", r"C:\Users\Ann Smith")
+    assert "Ann" not in left and "Smith" not in left, left
+    assert "ann" not in without_paths("see /srv/ann-data/x, then /home/ann/y", "/home/ann")
+
+
+@pytest.mark.parametrize("said", [
+    r"cannot open \Users\Bob Lee\notes.txt", r"\Users\Bob Lee", r'open "\Users\Bob Lee" now', r"(\Users\Bob Lee)",
+])
+def test_a_users_folder_with_no_drive_leaves_out_the_name(said) -> None:
+    from openskydive_bridge.watch_area import _no_paths
+
+    for left in (without_paths(said, "/nobody"), _no_paths(said)):
+        assert "Bob" not in left and "Lee" not in left, (said, left)
+
+
+@pytest.mark.parametrize("said", [
     "see https://h/x,/home/alice/secret now", r"see https://h/x;C:\Users\alice\secret now",
     "see https://h/x(/home/alice/secret) now", "see https://h/x|/home/alice/s now",
     "open file://localhost/Users/alice/secret.txt", "open file://host/home/alice/secret.txt", "C://Users/alice/x",

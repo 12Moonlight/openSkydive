@@ -67,7 +67,7 @@ import sys
 import time
 from io import BytesIO
 from dataclasses import dataclass, field, replace
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 from PIL import Image, ImageDraw
 
@@ -1238,17 +1238,44 @@ def _tries(record: dict) -> str:
 # and spaces too); with no slash after it, up to a bracket, a semicolon, a double quote or the line's end (spaces,
 # commas and apostrophes too: "Ann Smith", "smith, john", "o'brien"), less closing punctuation and spaces. The rest
 # of the sentence may go with it, never a part of the name. Wherever it starts: after a flag ("-L/home/x"), a colon
-# or a URL's "//" too.
-USER_FOLDER = re.compile(r"(?i)(?:\b[a-z]:[\\/]Users|/Users|/home)[\\/]"
-                         r"""(?:[^\\/\n]+(?=[\\/])|[^\\/\n;()"]*[^\\/\s;()"\]',.:!?])""")
+# or a URL's "//" too. On a UNC share "\\host\...\Users\<name>" goes whole, the host and any share before "Users"
+# with it ("\\host\c$\Users\...", "\\?\UNC\host\Users\..."), and a sentence's words before "Users" may go too.
+# "\Users\" with no drive counts where a path starts (after a space, a quote, a bracket or "=") and after a drive
+# letter the match before took: a name that runs on into a second "C:\Users\..." on the line leaves that one's
+# "\Users\<name>", which is then left out as well.
+USER_FOLDER = re.compile(r"(?i)(?:\\\\[^\\/\s]+(?:[\\/][^\\/\n;()\"]+)*?[\\/]Users|\b[a-z]:[\\/]Users"
+                         r"""|(?:(?<=[a-z]:)|(?<![^\s"'(\[=]))\\Users|/Users|/home)[\\/]"""
+                         r"""(?:(?P<folder>[^\\/\n]+)(?=[\\/])|[^\\/\n;()"]*[^\\/\s;()"\]',.:!?])""")
 # A Windows path (a drive or a UNC share): its folders may hold spaces, its last part ends at a space.
 _WINDOWS_PATH = r"(?:\b[A-Za-z]:[\\/]|\\\\)(?:[^\\/\n;,()'\"\[\]]+[\\/])*[^\\/\s;,()'\"\[\]]*"
+
+
+def without_user_folders(text: str, names: Iterable[str] = ()) -> str:
+    """``text`` with each user's folder made ``~``, and the user's name left out wherever else it shows in the text:
+    a folder further along ("...\\Ann Smith\\OneDrive - Ann Smith\\..."), another path, a word of it on its own.
+    The name comes from ``names`` and from every user folder with a slash after it, in a URL or not: better a few
+    words of a sentence left out too than a name let through."""
+    found = [name for name in names if name]
+
+    def cut(match: re.Match[str]) -> str:
+        if match.group("folder"):
+            found.append(match.group("folder"))
+        return "~"
+
+    text = USER_FOLDER.sub(cut, text)
+    words = {word for name in found for word in (name.strip(), *re.findall(r"[^\W\d_]{2,}", name))} - {""}
+    if not words:
+        return text
+    # Whole words only, and a one-letter name never as a drive letter: "c" leaves "C:\..." to the path rules.
+    either = "|".join(re.escape(word) + (r"(?!:[\\/])" if len(word) == 1 else "")
+                      for word in sorted(words, key=len, reverse=True))
+    return re.sub(rf"(?i)(?<![^\W_])(?:{either})(?![^\W_])", "~", text)
 
 
 def _no_paths(text: str) -> str:
     """``text`` with every absolute path left out (the helper's, from ``offered`` or an OSError's words), on any
     system. A part of a URL that looks like a path goes too: a URL made harder to read, never a name let through."""
-    text = USER_FOLDER.sub("~", text)  # first: a name is never cut in two by the rules below
+    text = without_user_folders(text)  # first: a name is never cut in two by the rules below
     # "(/usr/lib/...)", "[helper /x, exit 1]", "(C:\\...)", "(~/...)"
     text = re.sub(r"\s*[\(\[]\s*'?(?:/|~[\\/]|[A-Za-z]:[\\/]|\\\\)[^)\]]*[\)\]]", "", text)
     text = re.sub(rf"'?{_WINDOWS_PATH}'?", "a file", text)
