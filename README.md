@@ -527,7 +527,7 @@ For a standalone Python bridge, set `OPENSKYDIVE_PROVIDER` and `OPENSKYDIVE_MODE
 | Anthropic | `ANTHROPIC_API_KEY` |
 | OpenAI | `OPENAI_API_KEY` |
 | Google | `GEMINI_API_KEY` |
-| DeepSeek (e.g. `deepseek/deepseek-v4-flash`) | `DEEPSEEK_API_KEY` |
+| DeepSeek (e.g. `deepseek/deepseek-chat`) | `DEEPSEEK_API_KEY` |
 | Ollama, on this computer | none |
 | LM Studio, on this computer | none |
 | Custom OpenAI-compatible URL | `OPENSKYDIVE_API_BASE`, and `OPENSKYDIVE_API_KEY` if it needs one |
