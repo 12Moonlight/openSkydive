@@ -15,16 +15,18 @@ pub fn key_variable(provider: &str) -> Option<&'static str> {
         "anthropic" => Some("ANTHROPIC_API_KEY"),
         "openai" => Some("OPENAI_API_KEY"),
         "google" => Some("GEMINI_API_KEY"),
+        "deepseek" => Some("DEEPSEEK_API_KEY"),
         "custom" => Some("OPENSKYDIVE_API_KEY"),
         _ => None,
     }
 }
 
-const KNOWN: [&str; 5] = [
+const KNOWN: [&str; 6] = [
     "OPENROUTER_API_KEY",
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
     "OPENSKYDIVE_API_KEY",
 ];
 
@@ -105,6 +107,15 @@ mod tests {
 
     fn none(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn deepseek_uses_its_own_keychain_entry() {
+        let variable = key_variable("deepseek").unwrap();
+        assert_eq!(variable, "DEEPSEEK_API_KEY");
+        let vault = MemoryVault::default();
+        store_key(&vault, variable, "placeholder").unwrap();
+        assert_eq!(find_key(variable, &none, &vault).as_deref(), Some("placeholder"));
     }
 
     #[test]

@@ -16,6 +16,11 @@ KEY = "or-v1-3f9c2a7be41d90"
 ENV = {"OPENROUTER_API_KEY": KEY}
 
 
+def test_deepseek_key_is_scrubbed_even_without_a_bearer_prefix():
+    redactor = Redactor.from_env({"DEEPSEEK_API_KEY": KEY})
+    assert redactor.scrub(f"request failed: {KEY}") == f"request failed: {REDACTED}"
+
+
 class FrameworkError(Exception):
     """Stands for openJiuwen's wrapper, whose own text says nothing useful."""
 
