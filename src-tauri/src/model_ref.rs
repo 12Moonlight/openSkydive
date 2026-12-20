@@ -91,9 +91,9 @@ mod tests {
 
     #[test]
     fn parses_a_deepseek_model() {
-        let parsed = ModelRef::parse("deepseek/deepseek-flash").unwrap();
+        let parsed = ModelRef::parse("deepseek/deepseek-v4-flash").unwrap();
         assert_eq!(parsed.provider, "deepseek");
-        assert_eq!(parsed.model, "deepseek-flash");
+        assert_eq!(parsed.model, "deepseek-v4-flash");
     }
 
     #[test]

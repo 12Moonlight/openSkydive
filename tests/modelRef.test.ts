@@ -10,9 +10,9 @@ describe("parseModelRef", () => {
   });
 
   it("accepts a DeepSeek model without a custom endpoint", () => {
-    expect(parseModelRef("deepseek/deepseek-flash")).toEqual({
+    expect(parseModelRef("deepseek/deepseek-v4-flash")).toEqual({
       ok: true,
-      value: { provider: "deepseek", model: "deepseek-flash" },
+      value: { provider: "deepseek", model: "deepseek-v4-flash" },
     });
   });
 
