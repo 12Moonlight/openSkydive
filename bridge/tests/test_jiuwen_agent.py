@@ -71,6 +71,30 @@ def needs_computer_use():
     pytest.importorskip("mcp")
 
 
+async def test_qwen_desktop_task_needs_only_dashscope(needs_computer_use, monkeypatch):
+    from openskydive_bridge import live_brain
+    from .test_live_brain import ENV, FakeWire, act
+
+    wire = FakeWire([[act(1, "finish", answer="Ready")]])
+    monkeypatch.setattr(live_brain, "QwenWire", lambda env, url: wire)
+    agent = JiuwenAgent({**ENV, "OPENSKYDIVE_RUN_LOGS": "off", "OPENSKYDIVE_LOCATE": "off"})
+    try:
+        agent._agent = agent._build()
+        agent._agent.toolkit.connection = Connection()
+        answer = await agent.run("Say Ready", "qwen-only", lambda kind, data: None, _allow)
+        assert answer == "Ready"
+        assert wire.instructions == live_brain.BRAIN_PROMPT
+    finally:
+        await agent.close()
+
+
+def test_default_desktop_model_still_requires_its_key():
+    from openskydive_bridge.model_config import MissingKey
+
+    with pytest.raises(MissingKey, match="OPENROUTER_API_KEY"):
+        JiuwenAgent({})._build()
+
+
 def _agent(model: ScriptedModel, connection: Connection) -> JiuwenAgent:
     agent = JiuwenAgent(model.env)
     agent._agent = agent._build()
@@ -948,10 +972,11 @@ def test_the_agents_gate_takes_every_option_the_authorizer_takes():
     assert options(JiuwenAgent._gated) == options(Authorizer.__call__)  # noqa: SLF001
 
 
-async def test_once_the_run_has_read_its_last_instruction_it_takes_no_more(monkeypatch):
+@pytest.mark.parametrize("brain, change", [("", "make it 20 instead"), ("qwen-omni", "[STEERING] make it 20 instead")])
+async def test_once_the_run_has_read_its_last_instruction_it_takes_no_more(monkeypatch, brain, change):
     """After its last turn, the run clears the worker before it answers: words sent meanwhile are not taken (the
     app gives them back) instead of being said to be taken and then lost."""
-    agent = JiuwenAgent({})
+    agent = JiuwenAgent({"OPENSKYDIVE_BRAIN": brain, "OPENSKYDIVE_RUN_LOGS": "off"})
     agent._agent = object()  # built
     turns, late = [], []
 
@@ -967,5 +992,5 @@ async def test_once_the_run_has_read_its_last_instruction_it_takes_no_more(monke
     monkeypatch.setattr(RealAgent, "run", turn)
     monkeypatch.setattr(agent._worker, "clear", clears)
     await agent.run("make it 30", "c1", lambda kind, data: None, None)
-    assert turns == ["make it 30", "make it 20 instead"]
+    assert turns == ["make it 30", change]
     assert late == [False]
