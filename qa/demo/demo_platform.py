@@ -383,9 +383,9 @@ def install_calc(bt) -> None:
     original_prepare = bt.prepare
 
     def prepare(task, scratch):
-        if task != "calc":
+        if task not in bt.CALC_WANT:
             result = original_prepare(task, scratch)
-            if os.getenv("DEMO_PRIVATE_XVFB"):
+            if os.getenv("DEMO_PRIVATE_XVFB") and task != "edit":  # the editor's window is no Chrome page
                 from computer_use import Computer
                 with Computer() as c:
                     wait_for_apps(c.list_apps, "Planner test page")
@@ -397,6 +397,8 @@ def install_calc(bt) -> None:
         return {"before_tree": before, "reset_ok": calc_cleared(calc_display(before))}, None, None
 
     bt.prepare = prepare
+    if not WINDOWS:
+        bt.EDITOR = ["gedit", "--new-window"]
     bt.calc_tree = calc_tree
     bt.calc_display = calc_display
     bt.windows = lambda *owners: {"skipped": f"windows.swift is macOS only ({sys.platform})"}
