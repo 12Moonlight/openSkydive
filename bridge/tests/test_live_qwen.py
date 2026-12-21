@@ -290,3 +290,42 @@ async def test_old_transcript_during_local_command_detection_cannot_join_new_tur
         assert not any(e.type == "voice_intent" for e in app.events)
     finally:
         await app.session.close()
+
+
+async def test_a_task_voice_paused_is_told_so_and_continue_means_resume():
+    # 2026-12-20, GPU run: after "等一下" (held here) the model was told "running", took "好了，继续吧" as "go on talking"
+    # and called nothing. Paused, it is told so, and that "继续" is a resume.
+    q, sink = backend()
+    from openskydive_bridge.live_port import TOOLS
+    q._instructions, q._tools = "Original rules.", TOOLS
+    held = False
+    q.bind_task_state(lambda: True, lambda: held)
+    for n, held in enumerate((False, True)):
+        await q.speech_start()
+        if n:
+            await q.receive(dict(type="response.done", response=dict(id=str(n - 1))))
+        await q.audio(bytes(640))
+        await q.speech_end()
+        update = next(m for m in reversed(sink.sent) if m["type"] == "session.update")
+        rules = update["session"]["instructions"]
+        names = {t["function"]["name"] for t in update["session"]["tools"]}
+        assert "resume" in names and "start_task" not in names
+        if held:
+            assert "state: paused" in rules and "call resume" in rules
+        else:
+            assert rules.endswith("state: running")
+        await q.receive(dict(type="response.created", response=dict(id=str(n))))
+
+
+def test_after_the_question_the_model_is_told_an_answer_is_the_change():
+    from openskydive_bridge.live_port import TOOLS
+    q, _ = backend()
+    q._instructions, q._tools = "Original rules.", TOOLS
+    asked = True
+    q.bind_task_state(lambda: True, lambda: True, lambda: asked)
+    rules = q._settings(q._state())["instructions"]
+    assert "state: paused" in rules and "call steer with their words" in rules
+    asked = False
+    assert "which thing they meant" not in q._settings(q._state())["instructions"]
+    q.bind_task_state(lambda: False, None, lambda: True)
+    assert "call start_task with their words" in q._settings(q._state())["instructions"]
