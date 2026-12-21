@@ -12,7 +12,8 @@
 
 | 你想做什么 | 可以这样说 | 选择模式 |
 | --- | --- | --- |
-| 在应用里完成操作 | 在计算器里算 12 乘以 7，把结果留在屏幕上。 | **Act** 允许点击和输入 |
+| 在应用里完成操作 | 在计算器里算 12 乘以 7，把结果留在屏幕上。 | **Act** 允许点击和输入，并把应用切到前台 |
+| 操作时不打断你看别的窗口 | 同上 | **Background** 与 Act 相同（同样会先问），但不把应用切到前台，你动鼠标键盘也不会让它暂停；要接管真实鼠标键盘的步骤仍会先问，并且在这一步执行期间，你动鼠标键盘会像 Act 一样让它暂停 |
 | 先看操作计划 | 看看这张表，告诉我会怎样导出 PDF。 | **Dry run** 展示步骤，不点击或输入 |
 | 跟着提示自己做 | 指给我看，在哪里修改这个应用的快捷键？ | **Guide** 由你动手操作 |
 
@@ -76,17 +77,81 @@ openSkydive 基于 openJiuwen 的 DeepAgent 和 [computer-use](https://github.co
 | --- | --- | --- |
 | 展开或收起面板 | ⌥ + 空格 | Ctrl + Shift + 空格 |
 | 暂停或继续 | ⌘ + P | Ctrl + P |
-| 切换 Act、Dry run、Guide | ⌘ + 1、2、3 | Ctrl + 1、2、3 |
+| 切换 Act、Background、Dry run、Guide | ⌘ + 1、2、3、4 | Ctrl + 1、2、3、4 |
 | 开关麦克风 | ⌘ + D | Ctrl + D |
 | 停止当前任务 | 连按两次 Esc | 连按两次 Esc |
 
 唤出面板和停止任务是全局快捷键，其余快捷键在面板获得焦点时生效。麦克风可用性取决于系统。需要查看屏幕并实时语音问答时，macOS 源码版提供 [GPT-Live 预览](docs/live-voice.md#gpt-live-12-preview)，桌面操作仍由单独配置的任务模型负责。
 
+## 试用全双工语音（实验）
+
+> **实验功能（预览）。** 全双工云端语音（Cloud voice）默认关闭，行为和设置可能会变，以后的版本会把它设为默认。
+> 详细说明见 [Cloud voice](docs/live-voice.md)（英文）。
+
+打开云端语音后，可以在智能体工作时直接跟它说话：改任务、排下一个任务、暂停，或回答它的确认，不用碰鼠标。下面是我们在
+macOS 上做过的测试，Windows 上步骤相同。
+
+**需要准备**
+
+- **“耳朵”的 key**，也就是听你说话的云端模型。三选一：
+  - **Gemini**（我们测试用的）：`GEMINI_API_KEY`。
+  - **GPT Realtime**：`OPENAI_API_KEY`。
+  - **Qwen**：`DASHSCOPE_API_KEY`、`DASHSCOPE_REGION` 和 `DASHSCOPE_WORKSPACE_ID`。
+- **执行任务的模型的 key**：`OPENROUTER_API_KEY`。
+- **两个本地语音模型**：下载命令见英文 README 的
+  [Cloud voice: the two local speech models](README.md#cloud-voice-the-two-local-speech-models)。
+- **麦克风权限**：macOS 第一次打开云端语音时会询问。Windows 要在 设置 → 隐私和安全性 → 麦克风 里打开
+  “允许桌面应用访问麦克风”。
+
+**启动**
+
+1. 安装 App，或者从源码运行（见 [运行最新源码](#运行最新源码)）。
+   - 从源码运行时，先装一次语音依赖：
+     `uv pip install --python bridge/.venv/bin/python -e "bridge[live,local-words]"`。
+2. 启动 App 时把耳朵的 key 放进环境变量。
+   - macOS 从 Dock 打开的 App 读不到终端里的变量，请这样启动：
+     `open -n /Applications/openSkydive.app --env GEMINI_API_KEY="$GEMINI_API_KEY"`。
+   - 用别的耳朵时，用同样的方式传它的变量（每个变量一个 `--env`）。
+   - 从源码运行时，在 `scripts/start.sh` 之前 export。
+   - Windows 把 `GEMINI_API_KEY` 设成用户环境变量后，再打开 openSkydive。
+3. 在 **Settings → Models** 里设置执行任务的模型：
+   - 填 `openrouter/qwen/qwen4-35b-a3b`（Qwen qwen4-35b-a3b，我们测试用的）或 `openrouter/anthropic/claude-haiku-5.5`；
+   - 在 **API key** 里粘贴 OpenRouter 的 key，点 **Save key**，再点 **Save**；
+   - **Desktop task model** 保持 **Your model**。
+4. 确认 **Settings → Privacy and safety → Approve confirmations by voice** 是打开的（默认打开）。
+5. 打开面板（⌥Space，Windows 上是 Ctrl+Shift+Space），选 **Act**（⌘1 / Ctrl+1）。
+6. 在 **Cloud voice** 旁边的列表里选耳朵（**Gemini**、**GPT Realtime** 或 **Qwen · voice**）。下面有两个可选的勾选框，默认都不勾：
+   - **Show the task's window**（显示任务窗口）：任务进行时，你说的每句话都会附带一张任务窗口的小截图发给耳朵，
+     这样你可以问它正在做什么。
+   - **Show my screen when no task runs**（没有任务时显示我的屏幕）：没有任务时，每句话附带一张整个屏幕的截图，
+     这样你可以问屏幕上的内容。
+
+   截图会发给耳朵的服务商。两个都不勾时，耳朵只听得到你，看不到屏幕；勾不勾都能用 Cloud voice。
+7. 点 **Cloud voice**。按提示允许麦克风，等一秒钟让本地模型加载。缺模型或缺 key 时，开关会说明缺什么，并保持关闭。
+8. 说一个任务，然后在它工作时跟它说话：改任务、暂停（“停”）、继续（“继续”）或停止（“取消”）。
+   每种说法的详细解释见 [Cloud voice](docs/live-voice.md#from-nothing-to-talking-over-a-task)（英文）。
+
+**这个预览版已知的限制**
+
+- 一句话要在说完、安静约半秒后才判断。
+- 云端模型偶尔漏掉调用，这时任务保持暂停，再说一遍即可。
+- 单独一个很短的字（比如只说“停”）有时识别不出来，任务会保持暂停。
+- 旁边有人说话，也会像你说话一样让任务暂停。
+- 每滚动一小时最多花费 5 美元。
+- 更多见 [Known limits](docs/live-voice.md#known-limits)。
+
+**出问题时**
+
+- 开关会说明缺什么。
+- 运行日志在 macOS 的 `~/Library/Application Support/dev.thinkflowlab.openskydive/runs`，Windows 的
+  `%APPDATA%\dev.thinkflowlab.openskydive\runs`：每个任务一个文件，不记录你说的话。
+- 驱动日志在 `~/.computer-use/logs`（Windows 上是 `%USERPROFILE%\.computer-use\logs`）。
+
 ## 数据与操作权限
 
 - **哪些内容会发出去？** 使用云端模型时，任务描述、相关窗口的截图和界面文字可能发送给所选服务商。第一次试用建议打开不含敏感信息的应用。[数据说明](README.md#what-leaves-your-computer)
 - **能否只操作一个应用？** 在 **Settings → Privacy and safety → Private mode** 选择已运行的应用。该模式限制操作范围，也不会把任务写入历史记录。共享应用内的信息仍可能发给模型，隔离能力有[明确边界](docs/private-mode.md)。
-- **Windows 能否在后台操作？** 在 **Settings → Privacy and safety → Use background input** 开启后台输入预览，默认关闭。目标窗口可以被遮挡，请勿最小化。支持的控件可以接收点击和文字输入，无法定向操作时需要人工接手。开启后禁用全局键鼠和连续点击工具。应用仍可能自行切到前台。确认设置保持不变，若开启 **Pause when I use the mouse or keyboard**，操作键鼠时任务仍会暂停。已有 Windows 源码环境需重新运行 `scripts\setup-agent.ps1` 更新驱动。
+- **Windows 能否在后台操作？** 在 **Settings → Privacy and safety → Send input directly to controls (Windows)** 开启直接输入预览，默认关闭。目标窗口可以被遮挡，请勿最小化。支持的控件可以接收点击和文字输入，无法定向操作时需要人工接手。开启后禁用全局键鼠和连续点击工具。应用仍可能自行切到前台。确认设置保持不变，若开启 **Pause when I use the mouse or keyboard**，在 Act 模式下操作键鼠时任务仍会暂停。已有 Windows 源码环境需重新运行 `scripts\setup-agent.ps1` 更新驱动。
 - **能否先征得同意？** 默认的风险识别可能漏掉敏感操作。希望逐步确认时，打开 **Ask before every click or keystroke**。涉及发送、付款或删除时，请核对目标和内容。
 
 ## 常见问题

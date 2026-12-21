@@ -7,7 +7,7 @@ import sys
 
 from .driver import Desktop, Driving
 from .fake_agent import DEMO_SCRIPT, DemoDesktop, FakeAgent
-from .foreground import desktop_foreground
+from .foreground import app_shower, desktop_foreground
 from .hands_off import HandsOff, desktop_idle
 from .pointer import screen_size
 from .protocol import Event, StepAnswer, encode_event, encode_reply
@@ -108,7 +108,7 @@ def _desktop(args) -> Desktop:
 def _live_voice(args):
     """Cloud voice, built when the user turns it on: None without a configured provider (the switch then says so), and the
     demo never has it. The key stays in the environment; only the backend reads it, per connection."""
-    from . import live_gemini, live_qwen, realtime_backend
+    from . import live_gemini, live_openai_realtime, live_qwen, realtime_backend
 
     if args.fake:
         return None
@@ -122,6 +122,8 @@ def _live_voice(args):
             pass
         else:
             providers["qwen"] = lambda: realtime_backend.create_backend(os.environ, provider="qwen")
+    if live_openai_realtime.available(os.environ):
+        providers["openai"] = lambda: realtime_backend.create_backend(os.environ, provider="openai")
     openai = bool(os.environ.get("OPENAI_API_KEY", "").strip())
     if not providers and not openai:
         return None
@@ -146,6 +148,7 @@ def _live_voice(args):
                          spotter=default_spotter, detector_factory=lambda: speech_detect.default_detector(),
                          require_local=True)
         live.providers = providers.copy()
+        live.keep_open = frozenset({"qwen", "gemini", "openai"})  # while voice is on, the connection stays open, idle or not
         if openai:
             # Negotiate a video track only if at least one picture permission was granted for this session.
             live.providers["gpt-live"] = lambda: realtime_backend.create_backend(
@@ -160,6 +163,14 @@ def _hands_off(args) -> HandsOff | None:
     if args.fake or os.environ.get(PAUSE_VARIABLE, "1").strip() == "0":
         return None
     return HandsOff(desktop_idle())
+
+
+def _show(args):
+    """Bring the app a task acts on forward, so you see the agent work; never in the demo. Each task's mode decides
+    whether it is used: Act shows the app, the overlay's Background mode leaves it where it is (``Session``)."""
+    if args.fake:
+        return None
+    return app_shower()
 
 
 async def _run(args, redactor: Redactor) -> None:
@@ -184,6 +195,7 @@ async def _run(args, redactor: Redactor) -> None:
         driving=Driving(desktop, answer),
         scope=_scope(args),
         foreground=None if args.fake else desktop_foreground(),
+        show=_show(args),
         on_app_gone=lambda: end_within(CLOSE_SECONDS),
         live_voice=live_voice,
         task_model=_task_model(args, _agent_env(args)),

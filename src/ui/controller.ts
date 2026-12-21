@@ -9,12 +9,16 @@ import {
   type OverlayState,
   type Preferences,
 } from "../core/overlayState";
-import { OVERLAY_UI, type AgentCommand, type Mode } from "../core/protocol";
+import { OVERLAY_UI, agentMode, isVoiceEar, type AgentCommand, type OverlayMode, type VoiceOffWhy } from "../core/protocol";
 import type { AgentTransport } from "../transport/transport";
 import type { Intent, Pane } from "../core/intent";
 import { routeShortcut } from "../core/shortcutRouter";
 
 const TICK_MS = 1000;
+/** How long the bar shows how a task ended before it settles; a stopped task's notice then goes away. */
+export const NOTICE_MS = 4000;
+/** How long the pill shows what voice could not pass on. */
+export const VOICE_ALERT_MS = 4000;
 
 export interface ControllerDeps {
   transport: AgentTransport;
@@ -32,10 +36,13 @@ export interface ControllerDeps {
 export class Controller {
   private state: OverlayState;
   /** The mode the agent was last given; a follow-up in another mode must say so first. */
-  private agentMode: Mode | null = null;
+  private agentMode: OverlayMode | null = null;
   private closingVoice = false;
+  /** When the task shown last ended, while the bar still shows it fresh. */
+  private endedAt: number | null = null;
   private readonly unsubscribe: () => void;
   private readonly ticker: ReturnType<typeof setInterval>;
+  private voiceAlertTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly deps: ControllerDeps) {
     this.state = initialState(deps.preferences ?? {});
@@ -44,11 +51,13 @@ export class Controller {
       // The GPT-Live preview is for conversation only, including when a typed task is running.
       if (this.state.liveVoice.provider === "gpt-live" && (event.type === "voice_request" || event.type === "voice_steer")) return;
       this.apply(event);
+      if (event.type === "voice_alert" && this.state.voiceAlert === event.text) this.expireVoiceAlert(event.text);
       if (event.type === "voice_request") this.spoken(event.text, event.submit);
       if (event.type === "voice_steer") this.spokenSteer(event.task, event.text);
+      if (event.type === "voice_answer") this.spokenAnswer(event.task, event.id, event.allow);
       // Turned on just before the overlay closed: it does not listen unseen either.
       if (event.type === "live_voice" && event.on && (this.state.phase === "idle" || this.closingVoice)) {
-        this.deps.transport.send({ type: "set_live_voice", on: false });
+        this.deps.transport.send({ type: "set_live_voice", on: false, why: "overlay_closed" });
       }
     });
     this.ticker = setInterval(() => this.tick(), TICK_MS);
@@ -87,6 +96,8 @@ export class Controller {
         return this.apply({ type: "ui/toggleMic" });
       case "toggleLiveVoice":
         return this.toggleLiveVoice(intent);
+      case "cancelVoiceQueue":
+        return this.deps.transport.send({ type: "voice_queue_cancel" });
       case "setMode":
         return this.apply({ type: "ui/setMode", mode: intent.mode });
       case "answer":
@@ -101,7 +112,7 @@ export class Controller {
         this.apply({ type: "ui/setPreferences", chosen: intent.chosen });
         // Private mode: the core tells the bridge that runs now itself (`private_mode`); this asks too, when voice shows
         // on. Not always: a line to no bridge would start one.
-        if (intent.chosen.sharing.kind !== "all") this.closeVoice();
+        if (intent.chosen.sharing.kind !== "all") this.closeVoice("private");
         return;
       case "dismiss":
         return this.apply({ type: "ui/dismiss" });
@@ -118,27 +129,40 @@ export class Controller {
   }
 
   dispose(): void {
-    this.closeVoice();
+    this.closeVoice("closing");
     this.unsubscribe();
     clearInterval(this.ticker);
+    if (this.voiceAlertTimer !== null) clearTimeout(this.voiceAlertTimer);
+  }
+
+  /** The newest alert gets its own full time; an older timer would clear the same words early. */
+  private expireVoiceAlert(text: string): void {
+    if (this.voiceAlertTimer !== null) clearTimeout(this.voiceAlertTimer);
+    this.voiceAlertTimer = setTimeout(() => {
+      this.voiceAlertTimer = null;
+      this.apply({ type: "ui/voiceAlertExpired", text });
+    }, VOICE_ALERT_MS);
   }
 
   private apply(input: OverlayInput): void {
     const next = reduce(this.state, input);
     if (next === this.state) return;
-    const closed = this.state.phase !== "idle" && next.phase === "idle";
+    // A stopped task's notice closes the overlay for voice as going idle does: it shows no listening.
+    const closing = next.phase === "idle" || next.phase === "stopped";
+    const closed = this.state.phase !== "idle" && this.state.phase !== "stopped" && closing;
+    if (next.fresh && !this.state.fresh) this.endedAt = this.deps.clock();
     this.state = next;
     this.deps.render(next);
     // A closed overlay shows nothing: cloud voice does not listen unseen. The bridge says when it is off.
-    if (closed) this.closeVoice();
+    if (closed) this.closeVoice("overlay_closed");
   }
 
-  private closeVoice(): void {
+  private closeVoice(why: VoiceOffWhy): void {
     if (!this.state.liveVoice.opening && !this.state.liveVoice.on) return;
     if (this.state.liveVoice.opening) this.apply({ type: "ui/openingVoice", provider: null });
     // Keep rejecting delayed actions until the person explicitly switches on again.
     this.closingVoice = true;
-    this.deps.transport.send({ type: "set_live_voice", on: false });
+    this.deps.transport.send({ type: "set_live_voice", on: false, why });
   }
 
   /**
@@ -156,11 +180,12 @@ export class Controller {
     if (this.state === before) return;
     // A request taken without a task is one Private mode held back until an app is picked.
     if (task === null) return this.deps.openPane("privacy");
-    if (followUp && mode !== this.agentMode) this.deps.transport.send({ type: "set_mode", mode });
+    // Background goes as Act that leaves the app where it is (`agentMode`): the bridge's gate and pauses are Act's.
+    if (followUp && mode !== this.agentMode) this.deps.transport.send({ type: "set_mode", ...agentMode(mode) });
     const asked = taken ? { remote } : {};
     this.deps.transport.send(
       driven
-        ? { type: "drive", task, text: request, mode, ...asked }
+        ? { type: "drive", task, text: request, ...agentMode(mode), ...asked }
         : followUp
           ? {
               type: "follow_up",
@@ -170,7 +195,7 @@ export class Controller {
               previous_summary: before.message,
               ui: [...OVERLAY_UI],
             }
-          : { type: "start", task, text: request, mode, ui: [...OVERLAY_UI], ...asked },
+          : { type: "start", task, text: request, ...agentMode(mode), ui: [...OVERLAY_UI], ...asked },
     );
     this.agentMode = mode;
   }
@@ -189,18 +214,19 @@ export class Controller {
    * agent's own clicks could reach the switch. Turning it off works at any time.
    */
   private toggleLiveVoice({ provider, continuous, screen, screenIdle }: Extract<Intent, { type: "toggleLiveVoice" }>): void {
-    if (this.state.liveVoice.opening || this.state.liveVoice.on) return this.closeVoice();
+    if (this.state.liveVoice.opening || this.state.liveVoice.on) return this.closeVoice("switch");
     if (this.state.sharing.kind !== "all" || isRunning(this.state.phase)) return;
     if (provider === "gpt-live" && (continuous !== true || this.state.phase === "idle")) return;
     this.closingVoice = false;
     this.apply({ type: "ui/openingVoice", provider: provider ?? "gemini" });
-    const pictures = provider === "qwen" || provider === "gpt-live";
+    const pictures = isVoiceEar(provider) || provider === "gpt-live";
     this.deps.transport.send({
       type: "set_live_voice",
       on: true,
       ...(provider === "gpt-live" ? { voice_provider: provider, voice_continuous: true } : provider ? { voice_provider: provider } : {}),
       ...(pictures && screen === true ? { voice_screen: true } : {}),
       ...(pictures && screenIdle === true ? { voice_screen_idle: true } : {}),
+      ...(isVoiceEar(provider) && this.state.voiceApprovals ? { voice_answers: true } : {}),
     });
   }
 
@@ -217,6 +243,18 @@ export class Controller {
   private spokenSteer(task: string, text: string): void {
     if (this.closingVoice || !this.state.liveVoice.on || this.state.sharing.kind !== "all" || this.state.task !== task) return;
     if (takesSteering(this.state) && text.trim() !== "") this.steer(text.trim());
+  }
+
+  /**
+   * A yes or no said aloud to the open question, with "Approve confirmations by voice" on: the same path as its
+   * buttons, so the same checks (its picture on screen, no new instruction on its way), and only for that question.
+   */
+  private spokenAnswer(task: string, id: string, allow: boolean): void {
+    const { provider } = this.state.liveVoice;
+    if (this.closingVoice || !this.state.liveVoice.on || !isVoiceEar(provider)) return;
+    if (!this.state.voiceApprovals || this.state.sharing.kind !== "all") return;
+    if (this.state.task !== task || this.state.confirm?.id !== id) return;
+    this.answer(allow);
   }
 
   private stop(): void {
@@ -244,7 +282,9 @@ export class Controller {
   }
 
   private tick(): void {
-    if (isRunning(this.state.phase)) this.apply({ type: "ui/tick", at: this.deps.clock() });
+    const now = this.deps.clock();
+    if (isRunning(this.state.phase)) this.apply({ type: "ui/tick", at: now });
+    else if (this.state.fresh && this.endedAt !== null && now - this.endedAt >= NOTICE_MS) this.apply({ type: "ui/settle" });
   }
 
   private sendForTask(command: (task: string) => AgentCommand): void {

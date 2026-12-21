@@ -30,6 +30,7 @@ const ACTION_LABELS: Record<Action, string> = {
   modeAct: "Act mode",
   modeDry: "Dry run mode",
   modeGuide: "Guide mode",
+  modeBackground: "Background mode",
   allow: "Allow a confirmation",
   skip: "Skip a confirmation",
   rerun: "Run again",
@@ -78,6 +79,9 @@ function updateLine(status: UpdateStatus, download: () => Promise<void>): HTMLEl
   line.append(el("p", { class: "ok" }, [`Update available: ${status.available.version}`]), button);
   return line;
 }
+
+/** An action whose default keys you gave to another action: it has none until you set some. */
+const NOT_SET = "Not set (its key is taken)";
 
 /** Why these keys cannot be bound to the action, or `null` when they can. */
 function refusal(action: Action, keys: string, bindings: Bindings, platform: Platform): string | null {
@@ -192,7 +196,7 @@ export async function createSettingsView(root: HTMLElement, api: SettingsApi, in
     }
   };
 
-  type Switch = "confirmRisky" | "confirmAll" | "pauseOnInput" | "backgroundInput" | "keepHistory" | "mcpEnabled" | "micOn" | "showShortcutHints" | "checkUpdates";
+  type Switch = "confirmRisky" | "confirmAll" | "pauseOnInput" | "backgroundInput" | "voiceApprovals" | "keepHistory" | "mcpEnabled" | "micOn" | "showShortcutHints" | "checkUpdates";
   const toggle = (label: string, key: Switch, hint: string, where: HTMLElement) => {
     const input = el("input", { type: "checkbox" });
     input.checked = settings[key];
@@ -425,7 +429,7 @@ export async function createSettingsView(root: HTMLElement, api: SettingsApi, in
       const row = (action: Action): HTMLElement =>
         shortcutRow(
           action,
-          keysLabel(bindings[action], platform),
+          bindings[action] === "" ? NOT_SET : keysLabel(bindings[action], platform),
           action in settings.shortcuts,
           action === "mic" && !voice ? voiceUnavailable : null,
           record,
@@ -453,16 +457,24 @@ export async function createSettingsView(root: HTMLElement, api: SettingsApi, in
         toggle(
           "Pause when I use the mouse or keyboard",
           "pauseOnInput",
-          "If you touch the mouse or keyboard just before the agent clicks or types, it pauses. Resume carries on.",
+          "Act mode only: if you touch the mouse or keyboard just before the agent clicks or types, it pauses. Resume carries on. " +
+            "In Background mode they pause it only during a step that takes over the mouse and keyboard.",
+          into,
+        ),
+        toggle(
+          "Approve confirmations by voice",
+          "voiceApprovals",
+          "With cloud voice on (Qwen or Gemini), saying yes (“可以”, “确定”, “删除吧”, “go ahead”) or no (“不要”) answers the question on screen, " +
+            "like its buttons. Mishearing is not guarded against yet. Turn off to answer only by clicking. Applies the next time you turn cloud voice on.",
           into,
         ),
       );
       if (api.platform() === "windows") {
         into.append(
           toggle(
-            "Use background input",
+            "Send input directly to controls (Windows)",
             "backgroundInput",
-            "Click and type in supported windows without using global input. Apps may still come forward. Your pause setting above still applies.",
+            "Click and type in supported windows without using global input. Apps may still come forward. Your pause setting above still applies in Act mode.",
             into,
           ),
         );

@@ -12,6 +12,7 @@ const DEFAULTS: Settings = {
   confirmRisky: true,
   confirmAll: false,
   pauseOnInput: true,
+  voiceApprovals: true,
   backgroundInput: false,
   privateMode: false,
   privateApp: null,
@@ -177,6 +178,17 @@ describe("navigation", () => {
     button("History").click();
     await flush();
     expect(root.querySelector("h1")?.textContent).toBe("History");
+  });
+
+  it("lists the Background mode shortcut with the other modes", async () => {
+    await open("shortcuts");
+    expect(text()).toContain("Background mode");
+  });
+
+  it("shows a mode whose default key another shortcut took as not set", async () => {
+    api.bindings = async () => ({ ...defaultBindings("mac"), history: "Cmd+4", modeGuide: "" });
+    await open("shortcuts");
+    expect(root.querySelector<HTMLButtonElement>('[data-action="modeGuide"]')?.textContent).toBe("Not set (its key is taken)");
   });
 
   it("can be told to show a pane", async () => {
@@ -808,28 +820,45 @@ describe("privacy and safety", () => {
   it("pauses for your own mouse and keyboard unless turned off", async () => {
     await open("privacy");
     const pause = byLabel<HTMLInputElement>("Pause when I use the mouse or keyboard");
+    expect(pause.closest("label")?.textContent).toContain("Act mode only");
     expect(pause.checked).toBe(true);
     change(pause, false);
     await flush();
     expect(api.saved.at(-1)).toMatchObject({ pauseOnInput: false });
   });
 
+  it("has no background switch: Background is a mode in the overlay", async () => {
+    await open("privacy");
+    expect(() => byLabel("Work in the background")).toThrow();
+    expect(root.textContent).not.toContain("Work in the background");
+  });
+
+  it("approves confirmations by voice unless turned off, and says mishearing is not guarded against", async () => {
+    await open("privacy");
+    const voice = byLabel<HTMLInputElement>("Approve confirmations by voice");
+    expect(voice.checked).toBe(true);
+    expect(root.textContent).toContain("Mishearing is not guarded against yet");
+    change(voice, false);
+    await flush();
+    expect(api.saved.at(-1)).toMatchObject({ voiceApprovals: false });
+  });
+
   it("lets Windows users opt into background input independently of pausing for their own input", async () => {
     api.os = "windows";
     await open("privacy");
-    const box = byLabel<HTMLInputElement>("Use background input");
+    const box = byLabel<HTMLInputElement>("Send input directly to controls (Windows)");
     expect(box.checked).toBe(false);
     change(box, true);
     await flush();
     expect(api.saved.at(-1)).toEqual({ ...DEFAULTS, backgroundInput: true });
     await view.show("privacy");
-    expect(byLabel<HTMLInputElement>("Use background input").checked).toBe(true);
+    expect(byLabel<HTMLInputElement>("Send input directly to controls (Windows)").checked).toBe(true);
   });
 
   it.each(["mac", "linux"] as const)("hides background input on %s", async (platform) => {
     api.os = platform;
     await open("privacy");
-    expect(text()).not.toContain("Use background input");
+    expect(text()).not.toContain("Send input directly to controls (Windows)");
   });
 
   it("says that spotting risky steps is best effort", async () => {

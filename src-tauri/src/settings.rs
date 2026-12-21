@@ -52,6 +52,10 @@ pub struct Settings {
     pub confirm_all: bool,
     /// Pause before a click or keystroke when you have just used the mouse or keyboard.
     pub pause_on_input: bool,
+    /// A spoken yes or no through Qwen cloud voice may answer the question on screen, as its buttons do. On by default
+    /// (and in files from before it), so voice does not send the person to the mouse; it can be turned off. The overlay
+    /// reads it, and gives it to the bridge when cloud voice is turned on.
+    pub voice_approvals: bool,
     /// Windows only. Send input directly to supported app controls.
     pub background_input: bool,
     /// Private mode: the agent sees and uses only `private_app`, and nothing is written to History.
@@ -104,6 +108,7 @@ impl Default for Settings {
             confirm_risky: true,
             confirm_all: false,
             pause_on_input: true,
+            voice_approvals: true,
             background_input: false,
             private_mode: false,
             private_app: None,
@@ -137,6 +142,29 @@ impl Settings {
             || self.pause_on_input != after.pause_on_input
             || (cfg!(windows) && self.background_input != after.background_input)
             || self.shared_app() != after.shared_app()
+    }
+}
+
+/// The key of the old "Work in the background" switch, now the overlay's Background mode (chosen per task).
+const OLD_WORK_IN_BACKGROUND: &str = "workInBackground";
+
+impl FileStore {
+    /// Whether the file still has the old "Work in the background" switch on. The key is taken out of the file, which
+    /// is otherwise kept as written, so this is true once: the overlay then starts in Background mode, as the person
+    /// had chosen, and from the next start in Act, as for everyone. A missing or unreadable file, or one without the
+    /// key, is left as it is.
+    pub fn take_work_in_background(&self) -> bool {
+        let Ok(text) = fs::read_to_string(&self.path) else { return false };
+        let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return false;
+        };
+        let Some(old) = fields.remove(OLD_WORK_IN_BACKGROUND) else { return false };
+        if let Ok(rewritten) = serde_json::to_string_pretty(&serde_json::Value::Object(fields)) {
+            if let Err(error) = fs::write(&self.path, rewritten) {
+                eprintln!("openSkydive: could not take the old background switch out of the settings: {error}");
+            }
+        }
+        old == serde_json::Value::Bool(true)
     }
 }
 
@@ -183,6 +211,49 @@ mod tests {
         assert!(!settings.confirm_all);
         assert_eq!(settings.default_view, View::Pill);
         assert!(settings.pause_on_input);
+    }
+
+    #[test]
+    fn working_in_the_background_is_no_setting_any_more() {
+        // It is the overlay's Background mode, chosen per task.
+        assert!(serde_json::to_value(Settings::default()).unwrap().get("workInBackground").is_none());
+    }
+
+    #[test]
+    fn a_file_with_the_old_background_switch_on_still_loads_and_starts_the_overlay_in_background_once() {
+        let (_dir, store) = store();
+        store.save(&Settings::default()).unwrap();
+        fs::write(&store.path, r#"{"appearance":"popover","workInBackground":true,"fromNewerVersion":1}"#).unwrap();
+        assert_eq!(store.load().appearance, Appearance::Popover);
+        assert!(store.take_work_in_background(), "the overlay starts in Background this once");
+        assert!(!store.take_work_in_background(), "and from then on in Act, as for everyone");
+        let kept: serde_json::Value = serde_json::from_str(&fs::read_to_string(&store.path).unwrap()).unwrap();
+        assert_eq!(kept, serde_json::json!({"appearance":"popover","fromNewerVersion":1}));
+        assert_eq!(store.load().appearance, Appearance::Popover);
+    }
+
+    #[test]
+    fn a_file_with_the_old_background_switch_off_starts_in_act_and_loses_the_key() {
+        let (_dir, store) = store();
+        store.save(&Settings::default()).unwrap();
+        fs::write(&store.path, r#"{"appearance":"popover","workInBackground":false}"#).unwrap();
+        assert!(!store.take_work_in_background());
+        let kept: serde_json::Value = serde_json::from_str(&fs::read_to_string(&store.path).unwrap()).unwrap();
+        assert_eq!(kept, serde_json::json!({"appearance":"popover"}));
+    }
+
+    #[test]
+    fn a_missing_newer_or_unreadable_file_is_left_alone_by_the_background_migration() {
+        let (_dir, store) = store();
+        assert!(!store.take_work_in_background());
+        assert!(!store.path.exists(), "no file is written where there was none");
+        store.save(&Settings::default()).unwrap();
+        let written = fs::read_to_string(&store.path).unwrap();
+        assert!(!store.take_work_in_background());
+        assert_eq!(fs::read_to_string(&store.path).unwrap(), written, "a file without the key is not rewritten");
+        fs::write(&store.path, "{not json").unwrap();
+        assert!(!store.take_work_in_background());
+        assert_eq!(fs::read_to_string(&store.path).unwrap(), "{not json");
     }
 
     #[test]
@@ -256,6 +327,22 @@ mod tests {
         store.save(&off).unwrap();
         assert!(!store.load().check_updates);
         assert_eq!(serde_json::to_value(&off).unwrap()["checkUpdates"], false);
+    }
+
+    #[test]
+    fn approving_by_voice_is_on_by_default_and_in_files_from_before_it_and_stays_off_once_turned_off() {
+        assert!(Settings::default().voice_approvals);
+        let (_dir, store) = store();
+        store.save(&Settings::default()).unwrap();
+        fs::write(&store.path, r#"{"micOn": false}"#).unwrap();
+        assert!(store.load().voice_approvals);
+        let off = Settings {
+            voice_approvals: false,
+            ..Settings::default()
+        };
+        store.save(&off).unwrap();
+        assert!(!store.load().voice_approvals);
+        assert_eq!(serde_json::to_value(&off).unwrap()["voiceApprovals"], false);
     }
 
     #[test]
@@ -336,6 +423,11 @@ mod tests {
             },
             Settings {
                 private_app: Some("Mail".into()),
+                ..before.clone()
+            },
+            // The overlay reads it, and gives it to the bridge when cloud voice is turned on.
+            Settings {
+                voice_approvals: false,
                 ..before.clone()
             },
         ];

@@ -16,7 +16,7 @@ import {
   type Steering,
 } from "../core/overlayState";
 import type { Intent } from "../core/intent";
-import { isPreviewDataUrl, type Mode } from "../core/protocol";
+import { isPreviewDataUrl, isVoiceEar, type OverlayMode } from "../core/protocol";
 import { NO_KEY_LABELS, type KeyLabels } from "../core/shortcuts";
 import { blocksDictation, VOICE_UNAVAILABLE, type VoiceInfo } from "./voice";
 
@@ -104,7 +104,7 @@ export const SEEN_AFTER_MS = 500;
 /** How long the panel waits for a frame before looking again without one. */
 export const LOOK_AGAIN_MS = 100;
 
-type Tone = "blue" | "amber" | "green" | "red";
+type Tone = "blue" | "amber" | "green" | "red" | "grey";
 
 interface ButtonSpec {
   label: string;
@@ -116,8 +116,10 @@ interface ButtonSpec {
   key?: keyof KeyLabels;
 }
 
-const MODES: { mode: Mode; label: string; hint: string; key: keyof KeyLabels }[] = [
-  { mode: "act", label: "Act", hint: "It clicks and types for you.", key: "modeAct" },
+/** In this order; their keys, Cmd/Ctrl+1 to 4, follow it. */
+const MODES: { mode: OverlayMode; label: string; hint: string; key?: keyof KeyLabels }[] = [
+  { mode: "act", label: "Act", hint: "It clicks and types for you, with the app in front.", key: "modeAct" },
+  { mode: "background", label: "Background", hint: "It clicks and types for you, without bringing the app to the front. Your mouse and keyboard pause it only during a step that takes them over.", key: "modeBackground" },
   { mode: "dry", label: "Dry run", hint: "It plans every step and shows them, but touches nothing.", key: "modeDry" },
   { mode: "guide", label: "Guide", hint: "It points at where to click, and you do the clicking.", key: "modeGuide" },
 ];
@@ -141,6 +143,7 @@ const TONES: Record<Phase, Tone> = {
   undone: "amber",
   done: "green",
   failed: "red",
+  stopped: "grey",
 };
 
 const STATUS: Record<Phase, string> = {
@@ -153,7 +156,8 @@ const STATUS: Record<Phase, string> = {
   confirm: "Waiting for you",
   undone: "Undone",
   done: "Done",
-  failed: "Stopped",
+  failed: "Failed",
+  stopped: "Stopped",
 };
 
 // ---- small helpers that touch the page only when something really changed ----------------
@@ -582,7 +586,9 @@ export function cloudLine(state: OverlayState): string {
   const spent = `$${liveVoice.spentUsd.toFixed(2)} so far`;
   const where = liveVoice.provider === "qwen"
     ? "your microphone is on. Speech goes to Qwen, billed to your DashScope key"
-    : "your microphone is on. Speech goes to Gemini, billed to your Gemini key";
+    : liveVoice.provider === "openai"
+      ? "your microphone is on. Speech goes to OpenAI, billed to your OpenAI key"
+      : "your microphone is on. Speech goes to Gemini, billed to your Gemini key";
   return `${CLOUD_ON}: ${where}, ${spent}.${liveVoice.note === "" ? "" : ` ${liveVoice.note}`}`;
 }
 
@@ -613,7 +619,11 @@ function pillLine(state: OverlayState): PillLine {
     return state.phase === "confirm" ? { ...line, meta: state.handsNotice } : { ...line, title: state.handsNotice, meta: "" };
   }
   // The pill cannot be clicked while the bar lets clicks through: it offers no buttons, only the stop key.
-  if (state.hands !== null) return { title: HANDS_BUSY, meta: "", tag: "", buttons: [] };
+  if (state.hands !== null) return { title: HANDS_BUSY, meta: state.voiceAlert, tag: "", buttons: [] };
+  // What voice could not pass on stays in sight for a few seconds; the line keeps its buttons (Resume, Stop).
+  if (state.voiceAlert !== "") {
+    return state.phase === "confirm" ? { ...line, meta: state.voiceAlert } : { ...line, title: state.voiceAlert, meta: "" };
+  }
   return line;
 }
 
@@ -645,7 +655,18 @@ function phaseLine(state: OverlayState): PillLine {
       return { title: firstLine(state.message), meta: "", tag: "", buttons: [FOLLOW_UP, DISMISS] };
     case "failed":
       return { title: firstLine(state.message), meta: state.detail, tag: "", buttons: [RETRY, EXPAND, DISMISS] };
+    case "stopped":
+      return { title: state.message, meta: "", tag: "", buttons: [DISMISS] };
   }
+}
+
+const ENDED: readonly Phase[] = ["done", "failed", "stopped"];
+
+/** How the task ended, on the node that shows it, and whether it just did: the stylesheet colours it from these. */
+function markOutcome(node: Element, state: OverlayState): void {
+  const ended = ENDED.includes(state.phase);
+  setAttr(node, "data-outcome", ended ? state.phase : null);
+  setAttr(node, "data-fresh", ended && state.fresh ? "true" : null);
 }
 
 /** One steady line at a fixed width: it is built once and only its words change. */
@@ -678,6 +699,7 @@ class Pill {
     setText(this.cloud, state.liveVoice.listening ? badge : "Starting voice…");
     setShown(this.cloud, state.liveVoice.on || state.liveVoice.opening === "gpt-live");
     setAttr(this.dot, "data-tone", TONES[state.phase]);
+    markOutcome(this.node, state);
     setText(this.title, line.title);
     setAttr(this.title, "title", line.title);
     this.tag.update(line.tag);
@@ -750,6 +772,8 @@ class Panel {
   private readonly cloudProvider: HTMLSelectElement;
   private readonly cloudSwitch: HTMLButtonElement;
   private readonly cloudNote: HTMLElement;
+  private readonly cloudNext: HTMLElement;
+  private readonly cloudNextText: HTMLElement;
   private readonly cloudScreen: HTMLElement;
   private readonly cloudPreview: HTMLElement;
   private readonly cloudContinuous: HTMLInputElement;
@@ -759,7 +783,7 @@ class Panel {
   private readonly cloudIdleHint: HTMLElement;
   private readonly run: HTMLButtonElement;
   private readonly modesRow: HTMLElement;
-  private readonly modes = new Map<Mode, HTMLButtonElement>();
+  private readonly modes = new Map<OverlayMode, HTMLButtonElement>();
   private readonly modeHint: HTMLElement;
   private readonly voiceNote: HTMLElement;
   private readonly steerNote: HTMLElement;
@@ -851,6 +875,7 @@ class Panel {
     this.cloudSwitch = el("button", { type: "button", class: "btn cloud-switch", "data-part": "cloud-switch" }, ["Cloud voice"]);
     this.cloudProvider = el("select", { "aria-label": "Cloud voice provider", "data-part": "cloud-provider" }, [
       el("option", { value: "gemini" }, ["Gemini"]), el("option", { value: "qwen", title: "Requires speech. Silent screen tasks are unavailable." }, ["Qwen · voice"]),
+      el("option", { value: "openai" }, ["GPT Realtime"]),
       el("option", { value: "gpt-live" }, ["GPT-Live-1.2 · Preview"]),
     ]);
     this.cloudContinuous = el("input", { type: "checkbox", "data-part": "cloud-continuous" });
@@ -885,21 +910,25 @@ class Panel {
     });
     this.cloudSwitch.addEventListener("click", () => {
       const provider = this.cloudProvider.value;
-      if (this.last?.liveVoice.on || this.last?.liveVoice.opening || provider === "gemini") return emit({ type: "toggleLiveVoice" });
-      if (provider !== "gpt-live" && provider !== "qwen") return;
+      if (this.last?.liveVoice.on || this.last?.liveVoice.opening) return emit({ type: "toggleLiveVoice" });
+      if (provider !== "gpt-live" && !isVoiceEar(provider)) return;
       emit({
         type: "toggleLiveVoice", provider, screen: taskBox.checked, screenIdle: idleBox.checked,
         ...(provider === "gpt-live" ? { continuous: this.cloudContinuous.checked } : {}),
       });
     });
     this.cloudNote = el("p", { class: "cloud-note", "data-part": "cloud-note", role: "status" });
+    this.cloudNextText = el("span", { class: "cloud-next-text", "data-part": "cloud-next-text" });
+    const cancelNext = el("button", { type: "button", class: "cloud-next-cancel", "data-part": "cloud-next-cancel", "aria-label": "Cancel next request", title: "Cancel next request" }, ["×"]);
+    cancelNext.addEventListener("click", () => emit({ type: "cancelVoiceQueue" }));
+    this.cloudNext = el("p", { class: "cloud-note cloud-next", "data-part": "cloud-next" }, [this.cloudNextText, cancelNext]);
     this.run = el("button", { type: "button", class: "btn primary" }, ["Run"]);
     this.run.addEventListener("click", () => emit({ type: "submit", text: this.input.value }));
     const segments = MODES.map(({ mode, label, hint, key }) => {
       const button = el("button", { type: "button", class: "segment", title: hint }, [label]);
       button.addEventListener("click", () => emit({ type: "setMode", mode }));
       this.modes.set(mode, button);
-      this.hinted.push([button, key]);
+      if (key !== undefined) this.hinted.push([button, key]);
       return button;
     });
     this.modeHint = el("span", { class: "mode-hint", "data-part": "mode-hint" });
@@ -973,6 +1002,7 @@ class Panel {
       el("div", { class: "row" }, [this.mic, this.cloudProvider, this.cloudSwitch, this.input, this.run]),
       this.cloudScreen,
       this.cloudNote,
+      this.cloudNext,
       this.voiceNote,
       this.steerNote,
       this.modesRow,
@@ -1017,27 +1047,30 @@ class Panel {
     if (!shared || (active && provider && provider !== this.cloudProvider.value)) this.resetCloudPermissions();
     if (active && provider) this.cloudProvider.value = provider;
     const gpt = this.cloudProvider.value === "gpt-live";
-    const qwen = this.cloudProvider.value === "qwen";
+    const ear = { qwen: "Qwen", openai: "OpenAI" }[this.cloudProvider.value] ?? "Gemini";
     const fixed = active || !shared || isRunning(state.phase);
     this.cloudProvider.disabled = fixed;
     this.cloudContinuous.disabled = this.cloudScreenTask.disabled = this.cloudScreenIdle.disabled = fixed;
     // The person can always stop a session, even when the permissions have just been cleared.
     this.cloudSwitch.disabled = !active && (fixed || (gpt && !this.cloudContinuous.checked));
     setAttr(this.cloudSwitch, "aria-pressed", String(on));
-    const title = gpt ? "Continuously send microphone audio to OpenAI" : `Use your microphone and send speech to ${qwen ? "Qwen" : "Gemini"}`;
+    const title = gpt ? "Continuously send microphone audio to OpenAI" : `Use your microphone and send speech to ${ear}`;
     setAttr(this.cloudSwitch, "title", opening ? "Cancel cloud voice" : on ? "Turn off cloud voice" : shared ? title : CLOUD_PRIVATE);
-    setShown(this.cloudScreen, shared && (gpt || qwen));
+    setShown(this.cloudScreen, shared);
     setShown(this.cloudPreview, gpt);
     setText(this.cloudTaskHint, gpt
       ? "While a task runs, send OpenAI up to 1 frame per second of the task’s window."
-      : "With each sentence you say while a task runs, one small picture of the task's window goes to Qwen.");
+      : `With each sentence you say while a task runs, one small picture of the task's window goes to ${ear}.`);
     setText(this.cloudIdleHint, gpt
       ? "While no task runs, send OpenAI up to 1 frame per second of your whole screen."
-      : "With each sentence you say while no task runs, one picture of your whole screen goes to Qwen.");
+      : `With each sentence you say while no task runs, one picture of your whole screen goes to ${ear}.`);
     const cloud = cloudLine(state);
     setText(this.cloudNote, cloud);
     setAttr(this.cloudNote, "data-on", String(on));
     setShown(this.cloudNote, cloud !== "");
+    const next = state.liveVoice.on ? state.voiceNext : null;
+    setText(this.cloudNextText, next === null ? "" : `Next: ${next.text}${next.count > 1 ? ` (+${next.count - 1})` : ""}`);
+    setShown(this.cloudNext, next !== null);
   }
 
   private updateInput(state: OverlayState): void {
@@ -1335,12 +1368,13 @@ class Panel {
   }
 
   private updateResult(state: OverlayState, labels: KeyLabels): void {
-    const finished = state.phase === "done" || state.phase === "failed" || state.phase === "undone";
+    const finished = ENDED.includes(state.phase) || state.phase === "undone";
     setShown(this.result, finished);
+    markOutcome(this.result, state);
     setText(this.answer, finished ? state.message : "");
     setText(this.detail, state.phase === "failed" ? state.detail : "");
     setShown(this.detail, state.phase === "failed" && state.detail !== "");
-    this.resultButtons.update(state.phase === "failed" ? [RETRY, DISMISS] : state.phase === "done" ? [DISMISS] : [], labels);
+    this.resultButtons.update(state.phase === "failed" ? [RETRY, DISMISS] : state.phase === "done" || state.phase === "stopped" ? [DISMISS] : [], labels);
   }
 }
 

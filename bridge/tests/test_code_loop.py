@@ -6,6 +6,7 @@ few ms, and goes on when the bridge stops waiting, until a reset kills it (as co
 """
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -333,7 +334,11 @@ async def test_a_stop_while_a_cut_is_wound_up_still_resets_the_driver():
     running = asyncio.ensure_future(limited(call, BLIND, arbiter.held, reset=reset))
     await asyncio.sleep(0.02)
     arbiter.signal(pause_button("Paused"))
-    await asyncio.sleep(0.01)  # the call is being wound up
+    # The call is being wound up. Waited for, not slept: Windows' clock resolution is 15.6 ms, so asyncio runs a 10 ms
+    # sleep's timer on its next pass, before the pause has reached the call.
+    ends = time.monotonic() + 1.0
+    while not call.cancelled and time.monotonic() < ends:
+        await asyncio.sleep(0.005)
     assert call.cancelled and not running.done()
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -482,7 +487,7 @@ async def test_repro_pause_stops_the_clicking_in_the_driver(looping, monkeypatch
     await started(driver)
     await overlay.send("pause", task="t1")
     await overlay.until("done")
-    assert agent.told == PAUSED_NOTE and driver.resets == 1 and await driver.settled() == 0
+    assert agent.told == f"{PAUSED_NOTE} {RealAgent.RENUMBERED_SAID}" and driver.resets == 1 and await driver.settled() == 0
 
 
 async def test_repro_a_click_loop_is_stopped_in_the_driver_at_the_limit(looping, monkeypatch):

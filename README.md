@@ -254,6 +254,95 @@ scripts/start.sh
 The window that opens asks only for a model key. The overlay, voice and Guide mode differ a little on Linux:
 see [openSkydive on Linux](docs/linux.md).
 
+### Cloud voice: the two local speech models
+
+[Cloud voice](docs/live-voice.md) needs two small speech models on your computer. The app does not download them,
+and without them it does not turn Cloud voice on. Both are open weights:
+
+| Model | What it does | Size | Licence |
+|---|---|---|---|
+| X-ASR 160 ms streaming recognizer, Chinese and English (sherpa-onnx) | Hears short commands such as "stop" or "停" on your computer, so they act at once | about 160 MB | Apache-2.0 |
+| Silero VAD | Detects when you start and stop speaking | under 1 MB | MIT |
+
+```bash
+mkdir -p ~/.cache/openskydive/voice && cd ~/.cache/openskydive/voice
+curl -LO https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05.tar.bz2
+tar xjf sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05.tar.bz2 && rm sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05.tar.bz2
+curl -L -o silero_vad.onnx https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx
+```
+
+To keep them elsewhere, point `OPENSKYDIVE_VOICE_MODEL` at the extracted X-ASR folder and `OPENSKYDIVE_VAD_MODEL`
+at `silero_vad.onnx`. Cloud voice also needs the key of the voice provider you choose, for example
+`GEMINI_API_KEY` for Gemini; see [Cloud voice](docs/live-voice.md#setup).
+
+## Try full-duplex voice (experimental)
+
+> **Experimental (preview).** Full-duplex Cloud voice is off by default, and its behaviour and settings may
+> change. It will become the default in a later release. Details: [Cloud voice](docs/live-voice.md).
+
+With Cloud voice on, you talk to the agent while it works. You can change the task, queue the next one, pause
+it, or answer its questions, without the mouse. This section repeats the test we ran on macOS. It works the same
+on Windows.
+
+**You need**
+
+- **A key for the ear**, the cloud model that hears you. Choose one:
+  - **Gemini** (what we tested): `GEMINI_API_KEY`.
+  - **GPT Realtime**: `OPENAI_API_KEY`.
+  - **Qwen**: `DASHSCOPE_API_KEY`, `DASHSCOPE_REGION` and `DASHSCOPE_WORKSPACE_ID`.
+- **A key for the desktop task model**, the model that does the work: `OPENROUTER_API_KEY`.
+- **The two local speech models**: see [Cloud voice: the two local speech models](#cloud-voice-the-two-local-speech-models).
+- **Microphone access.** macOS asks the first time you turn Cloud voice on. On Windows, turn on *Let desktop apps
+  access your microphone* in Settings → Privacy & security → Microphone.
+
+**Start**
+
+1. Install the app ([Download](#download)), or run from source ([Run from source](#run-from-source)).
+   - From source, add the voice packages once:
+     `uv pip install --python bridge/.venv/bin/python -e "bridge[live,local-words]"`.
+2. Start the app with the ear's key in its environment.
+   - On macOS, an app opened from the Dock doesn't see your shell variables, so start it with
+     `open -n /Applications/openSkydive.app --env GEMINI_API_KEY="$GEMINI_API_KEY"`.
+   - For another ear, pass its variables the same way (`--env` once per variable).
+   - From source, export the key before `scripts/start.sh`.
+   - On Windows, set `GEMINI_API_KEY` as a user environment variable, then start openSkydive.
+3. Set the desktop task model in **Settings → Models**:
+   - enter `openrouter/qwen/qwen4-35b-a3b` (Qwen qwen4-35b-a3b, what we tested) or `openrouter/anthropic/claude-haiku-5.5`;
+   - paste the OpenRouter key in **API key**, choose **Save key**, then **Save**;
+   - leave **Desktop task model** on **Your model**.
+4. Check that **Settings → Privacy and safety → Approve confirmations by voice** is on (the default).
+5. Open the panel (⌥Space, or Ctrl+Shift+Space on Windows) and choose **Act** (⌘1 / Ctrl+1).
+6. Choose the ear in the list next to **Cloud voice** (**Gemini**, **GPT Realtime** or **Qwen · voice**). Below it
+   are two optional boxes, both off by default:
+   - **Show the task's window**: while a task runs, each sentence you say goes to the ear with one small picture of
+     the task's window, so you can ask about what it is doing.
+   - **Show my screen when no task runs**: while no task runs, each sentence goes with one picture of your whole
+     screen, so you can ask about what you see.
+
+   The pictures go to the ear's provider. With neither box ticked, the ear hears you but sees nothing; Cloud voice
+   works either way.
+7. Click **Cloud voice**. Allow the microphone if asked, and wait a second while the local models load. If a model
+   or the key is missing, the switch says which and stays off.
+8. Say a task, then talk while it works: change it, pause it ("停", "wait"), go on ("继续"), or stop it ("取消").
+   [Cloud voice](docs/live-voice.md#from-nothing-to-talking-over-a-task) explains each.
+
+**Known limits of this preview**
+
+- A sentence is decided when it ends, after about half a second of quiet.
+- The cloud model sometimes misses a call. The task then stays paused; say it again.
+- Single short words like a lone "停" are sometimes not recognized; the task then stays held.
+- Other people talking nearby hold the task like you do.
+- Spending is capped at $5 in any rolling hour.
+- More in [Known limits](docs/live-voice.md#known-limits).
+
+**If something fails**
+
+- The switch says what is missing.
+- Run logs are in `~/Library/Application Support/dev.thinkflowlab.openskydive/runs` on macOS, or
+  `%APPDATA%\dev.thinkflowlab.openskydive\runs` on Windows: one file per task, never your words.
+- The driver's log is in `~/.computer-use/logs` (`%USERPROFILE%\.computer-use\logs` on Windows).
+- See also [Check your setup](#check-your-setup).
+
 ## openSkydive vs. OpenAI Skydive
 
 Both let you control your desktop by voice or text. With openSkydive you choose the system, the model and how
@@ -268,8 +357,8 @@ much the agent may do.
 | What the model gets | Your task, and the accessibility text and screenshots of the apps the agent works in, or of one app in [Private mode](#private-mode) | Live video of your screen and audio from your microphone in voice mode |
 | Before risky steps | Tries to ask before sending, deleting or paying. Dry run, Guide and *Ask before every click or keystroke* limit it further. | Asks before it sends a message or shares sensitive information |
 
-On macOS, the opt-in [Cloud voice](docs/live-voice.md) switch lets you interrupt a spoken reply and
-change a running task. Choose Gemini or Qwen before turning it on. Both require the matching provider credentials and two local speech models.
+On macOS and Windows, the opt-in [Cloud voice](docs/live-voice.md) switch lets you interrupt a spoken reply and
+change a running task. Choose Gemini, Qwen or GPT Realtime before turning it on. Each requires the matching provider credentials and [two local speech models](#cloud-voice-the-two-local-speech-models).
 The [GPT-Live-1.2 preview](docs/live-voice.md#gpt-live-12-preview) lets you speak over replies and ask about
 your screen in a one-minute conversation. Desktop commands still go through the task bar.
 
@@ -282,17 +371,17 @@ Details for OpenAI Skydive are from OpenAI's [access guide](https://learn.chatgp
 - **Built for long tasks.** The agent reads each app's accessibility tree as well as screenshots, and its
   harness is made for long work across several apps ([paper](https://arxiv.org/abs/2611.36988)).
 - **Voice or text.** Speak while the bar is open, or type. A finished sentence starts the task.
-- **Three modes.** Act does the task. Dry run shows each step and clicks nothing. Guide shows you each step to
-  do yourself.
+- **Four modes.** Act does the task with the app in front. Background does it without bringing the app to the
+  front. Dry run shows each step and clicks nothing. Guide shows you each step to do yourself.
 - **Asks before risky steps.** Before sending, deleting or paying, the agent asks and waits for you. See
   [How sure is "asks first"?](#how-sure-is-asks-first)
 - **Stop and pause.** Esc Esc stops the task. Touching the mouse or keyboard just before the agent acts pauses
-  it.
-- **Windows background input (preview).** Turn on **Settings → Privacy and safety → Use background input**
+  it, except in Background mode, where only a step that takes over the mouse and keyboard pauses.
+- **Windows direct input to controls (preview).** Turn on **Settings → Privacy and safety → Send input directly to controls (Windows)**
   before starting a task. The agent can click or type in supported controls even when another window covers
   them. Global mouse and keyboard input and repeated clicking are disabled. If a control requires the foreground,
   the agent needs your help. Keep the window open and restored. Apps may bring themselves forward.
-  **Pause when I use the mouse or keyboard** still pauses the task if enabled. The background switch is
+  **Pause when I use the mouse or keyboard** still pauses the task in Act mode if enabled. This switch is
   off by default and leaves your confirmation settings unchanged.
 - **Change course mid-task.** Type in the panel while it works ("not 30, make it 20") and press Enter: the agent
   reads it before its next step. Clicking and typing in the panel is using the mouse and keyboard, so the agent
@@ -357,13 +446,19 @@ the keychain. The TypeScript, Rust and Python tests all check the same contract,
 
 | Mode | What happens |
 | --- | --- |
-| Act | The agent does the task. It tries to ask first before sending, deleting or paying. |
+| Act | The agent does the task. It brings the app it works in to the front, so you see what it does. It tries to ask first before sending, deleting or paying. |
+| Background | As Act, with the same questions, but the app is left where it is and touching the mouse or keyboard does not pause it: you keep using the computer while it works. A step that needs the real mouse and keyboard, such as a click at a point on the screen, still asks first and brings its app forward, and while that step runs, touching the mouse or keyboard pauses it as in Act. |
 | Dry run | The agent plans and shows each step; nothing is clicked or typed. |
 | Guide | The agent shows you each step to do yourself. |
 
+Choose the mode in the panel before you run a task; a task started by voice uses the mode chosen there. Background
+replaces the earlier *Work in the background* switch in Settings: if you had it on, the panel starts in Background once
+after the update.
+
 The screen's edge glows blue while the agent works, and amber when it needs you.
 
-If you touch the mouse or keyboard while the agent works, it pauses within a moment. The bar says so, and
+If you touch the mouse or keyboard while the agent works in Act mode, it pauses within a moment (in Background
+mode only during a step that took over the mouse and keyboard, and not with *Pause when I use the mouse or keyboard* off). The bar says so, and
 **Resume** (or ⌘P in the panel) continues. What you pressed to start the task or to resume doesn't count, and neither do
 the agent's own clicks. While the agent is in the middle of one of its own steps, your input cannot be told apart from
 its clicks and keys: if you keep going, it pauses once that step ends; to stop it at once, press **Esc Esc**. Turn it
@@ -404,7 +499,7 @@ another app, and whatever the shared app shows goes to the model.
 | Stop | Esc Esc | Esc Esc | anywhere, while a task runs |
 | Pause / resume | ⌘P | Ctrl+P | in the panel |
 | Microphone | ⌘D | Ctrl+D | in the panel |
-| Act / Dry run / Guide | ⌘1 / ⌘2 / ⌘3 | Ctrl+1 / 2 / 3 | in the panel |
+| Act / Background / Dry run / Guide | ⌘1 / ⌘2 / ⌘3 / ⌘4 | Ctrl+1 / 2 / 3 / 4 | in the panel |
 | Allow / skip a confirmation | ⌘↩ / ⌘⌫ | Ctrl+Enter / Ctrl+Backspace | in the panel |
 | Run again | ⌘R | Ctrl+R | in the panel |
 | History / Settings | ⌘Y / ⌘, | Ctrl+H / Ctrl+, | in the panel |
@@ -652,12 +747,14 @@ in Settings → Updates → *Check for updates*.
   The model has no desktop tools. The bridge reserves $0.05 for audio or $0.07 with video in the same hourly
   ledger described below, even if you stop early. The preview ends after 60 seconds including connection time.
   See [setup and the optional synthetic test](docs/live-voice.md#gpt-live-12-preview).
-- **Gemini and Qwen** require both local models described below, so when you start speaking is never
+- **Gemini, Qwen and GPT Realtime** require both local models described below, so when you start speaking is never
   told by loudness alone, and a short holding word (停, 等一下, wait, pause…) is acted on here and never sent, also on a
   slow connection or when the local recognizer fails. Other short commands (继续, 取消, continue, cancel) go to the
   model like any sentence, with the hands held. While it is on, the panel and the pill say so in orange with what it
-  has cost. Closing the overlay turns it off. On macOS this uses microphone permission. Local dictation stops
-  during Cloud voice. An AVAudioEngine with voice processing enabled records and plays replies together.
+  has cost. Closing the overlay turns it off. On macOS this uses microphone permission; on Windows it
+  needs "Let desktop apps access your microphone" on in Settings → Privacy & security → Microphone. Local dictation
+  stops during Cloud voice. On macOS an AVAudioEngine with voice processing enabled records and plays replies
+  together; on Windows the system's Voice Capture DSP records with echo cancellation while WASAPI plays replies.
   Speech detected locally cuts off playback and holds the task. By default this voice stream sends no desktop
   pictures; the two picture switches below are off unless you tick them before turning voice on.
   A desktop task still uses its own configured model and sharing rules.
@@ -670,9 +767,30 @@ in Settings → Updates → *Check for updates*.
     Qwen receives the task state (idle or running) with each reply request. With `voice_screen` on (below), while a
     task runs, it also gets before a sentence a status line with the task's step count and the title of its last
     step (written by the task's model from what is on your screen, so it can name what is there). Prior session summaries stay local for Qwen. [Limits and pricing](docs/qwen-omni-live.md).
+    With **Settings → Privacy → Approve confirmations by voice** on (on by default; turn it off to answer only by clicking), while a question is on screen
+    Qwen is also told that one is open and gets one more tool, `answer`; with `voice_screen` on it also gets the
+    question's words (written from what is on your screen) as a status line before a sentence. Your spoken yes or
+    no then answers that question through the overlay, as its buttons do. Nothing is stored. Mishearing is not
+    guarded against yet: a misheard "可以" allows the step.
   - *Where:* By default, Google's Gemini Live API, over one WebSocket to `generativelanguage.googleapis.com`, with your
     `GEMINI_API_KEY` in the request header only. It is billed to that key. Only `gemini-4-live`, whose prices the
-    bridge knows, is used.
+    bridge knows, is used. Gemini gets what Qwen gets: the task state (idle, running, paused, a question on screen)
+    with the rules and tools for it (`contextUpdate`, sent again before a sentence when it changed), with
+    `voice_screen` on the same progress line, with Approve confirmations by voice on the question's words and the
+    `answer` tool, and the pictures below. The connection stays open while Cloud voice is on: with nothing said, the
+    bridge tells it every 60 s that it is still wanted (the rules again; no audio, nothing the model answers), since
+    Google closes one idle for 120 s, and replaces it after 50 minutes.
+  - *Where:* GPT Realtime (`voice_provider` `openai`), OpenAI's Realtime API, over one WebSocket to `api.openai.com`
+    (`/v1/realtime`), with your `OPENAI_API_KEY` in the Authorization header only, billed to that key. The model is
+    `gpt-realtime-2.1` (GPT-Live-1.2 itself is offered only on the preview's WebRTC session API); OpenAI transcribes
+    each sentence with `gpt-4o-mini-transcribe` and receives the answers to the model's own calls. Your voice goes as
+    24 kHz audio (the 16 kHz sentence, upsampled on your Mac). GPT Realtime gets what Gemini gets: the task state with the
+    rules and tools for it (`session.update`, before a sentence when it changed), with `voice_screen` on the progress
+    line, with Approve confirmations by voice on the question's words and the `answer` tool, the pictures below, and
+    when a connection opens again the text of what you said earlier (the same as Gemini's). If you speak over a
+    reply, the bridge asks OpenAI to cancel it. The connection stays open while Cloud voice is on: with nothing said,
+    the bridge sends the current rules again every 120 s (no audio, nothing the model answers) and replaces the
+    connection after 50 minutes (OpenAI ends one at 60).
   - *What:* your voice as 16 kHz mono audio for each sentence that is not a holding word: from 300 ms before your
     Mac hears you start (so the first syllable is whole) to about 500 ms after you stop (the quiet that ends the
     sentence), and nothing between sentences. Short status lines (a task is running, paused) and the answers to the model's own calls.
@@ -682,26 +800,26 @@ in Settings → Updates → *Check for updates*.
     speaking is told on your Mac by the Silero VAD model (`silero_vad.onnx`), and short commands by a local speech
     model, both read from `~/.cache/openskydive/voice/` (or `OPENSKYDIVE_VAD_MODEL`, `OPENSKYDIVE_VOICE_MODEL`); the
     bridge does not download them.
-  - *Pictures with a sentence while a task runs* (`voice_screen` on `set_live_voice`, Qwen only, off unless the
+  - *Pictures with a sentence while a task runs* (`voice_screen` on `set_live_voice`, Qwen, Gemini and GPT Realtime, off unless the
     overlay sends it): with each sentence that goes to the model, at most one picture: the newest picture the task's
     own model was given (a window the task may see, or a part of one), scaled down to fit 640x360 and sent as a JPEG
     (about 8-40 KB). No new capture is made; with a local task model, this is the first time that picture leaves
     your computer. Not while the task is paused, never in Private mode or while one app is shared, never for a
     holding word kept on your computer, and nothing between sentences.
-  - *Pictures with a sentence while no task runs* (`voice_screen_idle`, a switch of its own, Qwen only, off unless
+  - *Pictures with a sentence while no task runs* (`voice_screen_idle`, a switch of its own, Qwen, Gemini and GPT Realtime, off unless
     the overlay sends it): when you speak with no task running, one read of the whole screen through the computer-use driver,
     made when your Mac hears you start, scaled down to fit 960x540 and sent as a JPEG (about 15-40 KB) with that
     sentence only. It
     shows whatever is on your screen, other apps included. Never in Private mode or while one app is shared (Cloud
     voice cannot be on then), never for a holding word, nothing between sentences, nothing while the microphone is
     off. Only the overlay's own switch line carries either switch; no remote action, MCP tool or voice intent can
-    turn them on, and turning Cloud voice off forgets both. With Gemini both are ignored. In the panel they are two
-    boxes under the Cloud voice switch, shown when Qwen is chosen and every app is shared (cleared in Private mode),
+    turn them on, and turning Cloud voice off forgets both. With the GPT-Live-1.2 preview they work as its preview describes. In the panel they are two
+    boxes under the Cloud voice switch, shown when every app is shared (cleared in Private mode),
     unticked each time, each with a line saying what goes; they are read when you click Cloud voice on and cannot be
     changed while it is on.
   - *When:* the microphone stays on while Cloud voice is enabled, including during replies. Audio leaves
     the computer only for detected speech after local command checks. The
-    connection closes after 60 seconds with nothing said and opens again when you next speak.
+    connection stays open while Cloud voice is on (Gemini, Qwen and GPT Realtime, above) and carries nothing between sentences.
   - *Cost cap:* $5.00 in any rolling hour. The bridge checks before sending more and turns off at the limit.
     Billing arrives after each reply, so the final reply can exceed the remaining budget. A reply whose
     cost the server does not report is counted as $0.05, several times what one costs. What it spent is kept on

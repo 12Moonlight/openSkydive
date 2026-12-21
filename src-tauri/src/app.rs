@@ -60,6 +60,9 @@ struct Core {
     /// The area agreement, while the bar lets the agent's clicks through. Used on the main thread only.
     hands: Mutex<Hands>,
     store: FileStore,
+    /// Settings had the old "Work in the background" switch on: the overlay's first start takes it, and starts in
+    /// Background mode once (`FileStore::take_work_in_background`).
+    start_in_background: AtomicBool,
     history: History,
     notes: NotesFile,
     focus: Mutex<SystemFocus>,
@@ -652,6 +655,13 @@ fn mascot_clicked(app: AppHandle) {
 #[tauri::command]
 fn get_settings(core: tauri::State<'_, Core>) -> Settings {
     core.store.load()
+}
+
+/// Whether the overlay starts in Background mode: true once, for a person who had Settings' old "Work in the
+/// background" switch on; from then on the overlay starts in Act.
+#[tauri::command]
+fn take_start_in_background(core: tauri::State<'_, Core>) -> bool {
+    core.start_in_background.swap(false, Ordering::SeqCst)
 }
 
 #[tauri::command]
@@ -1628,6 +1638,8 @@ pub fn run() {
             let spot_file = SpotFile::new(config.join("bar-spot.json"));
             let (nudge, nudges) = mpsc::channel::<()>();
             app.manage(crate::voice::Voice::default());
+            let store = FileStore::new(config.join("settings.json"));
+            let start_in_background = store.take_work_in_background();
             app.manage(Core {
                 agent,
                 commands: Mutex::new(commands),
@@ -1635,7 +1647,8 @@ pub fn run() {
                 agent_keys: AtomicBool::new(false),
                 hands_esc: AtomicBool::new(false),
                 hands: Mutex::new(Hands::new()),
-                store: FileStore::new(config.join("settings.json")),
+                store,
+                start_in_background: AtomicBool::new(start_in_background),
                 history: History::new(data.join("history.jsonl")),
                 notes: NotesFile::new(data.join("app-notes.json")),
                 focus: Mutex::new(system_focus()),
@@ -1706,6 +1719,7 @@ pub fn run() {
             set_marks,
             mascot_clicked,
             get_settings,
+            take_start_in_background,
             save_settings,
             get_bindings,
             platform,
@@ -1770,6 +1784,13 @@ mod tests {
             .env
             .contains(&("OPENSKYDIVE_PROVIDER".to_string(), "demo".to_string())));
         assert_eq!(key_variable(&settings.model.provider), None);
+    }
+
+    #[test]
+    fn the_bridge_is_not_told_at_launch_whether_to_work_in_the_background() {
+        // Each task says so with its mode (the overlay's Background mode), not the bridge's environment.
+        let invocation = invocation_for(&Settings::default(), std::path::Path::new("/bridge"), false, false);
+        assert!(!invocation.env.iter().any(|(name, _)| name == "OPENSKYDIVE_WORK_IN_BACKGROUND"));
     }
 
     #[test]
