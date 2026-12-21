@@ -69,6 +69,7 @@ from .live_port import INSTRUCTIONS, INTENTS, PAUSE, RESUME, START_TASK, STEER, 
 from .local_words import Spotter, command_of, sounds_like_a_hold
 from .protocol import Event
 from .speech_detect import BLOCK_MS, FloorDetector
+from .voice_overlap import CONTINUATION_MS, Overlap, acknowledgement, possible_ack, unfinished
 
 log = logging.getLogger(__name__)
 
@@ -241,6 +242,8 @@ class _Turn:
     started: float = 0.0
     keep_hold: bool = False  # it may have been a holding word, misheard: nothing done keeps the task paused
     called: bool = False  # the model made its one call for this sentence: any later call came after a tool result
+    playback_only: bool = False  # a reply kept audible through an acknowledgement has no more authority
+    overlapped: bool = False  # still check the final words if playback had to stop before recognition
     withheld: bool = False  # the local command model was loading or failed: nothing of this sentence leaves the computer
     audio_s: float = 0.0  # audio heard on this machine so far: a short command is judged by it, not by the clock
     task_epoch: int = 0  # the task it was said in (``LiveVoice.forget``): its reply never acts on a later one
@@ -421,6 +424,9 @@ class LiveVoice:
         self._checked = clock()
         self.spent_usd = 0.0
         self._preview_reserve = 0.0
+        self._overlap = Overlap()
+        self._preview_words = ""
+        self._preview_spotting = False
         self._lines: deque[str] = deque(maxlen=SUMMARY_LINES)  # the user's own words only
         self._last_frame = b""
         self._last_speech = clock()
@@ -476,8 +482,13 @@ class LiveVoice:
         if self.provider == "gpt-live":
             # The continuous mic has separate consent. The local VAD cuts playback, never gates the uplink.
             from .live_openai import RELEASE_MS
+            from .local_words import available
 
             self._preview_reserve = 0.0
+            # Optional for the continuous preview. A missing recognizer keeps immediate interruption.
+            if (self._require_local and self._spotter_factory and self._spotter is None
+                    and self._loading is None and available()):
+                self._loading = asyncio.create_task(asyncio.to_thread(self._spotter_factory))
             # Keep short pauses within a correction together. Only playback waits, the mic stays live.
             if self._new_detector is not None:
                 self._detector.end_blocks = RELEASE_MS // BLOCK_MS
@@ -561,22 +572,65 @@ class LiveVoice:
                     pcm = await self._frames.get()
                     backend = self._backend
                     edges = self._detector.feed(pcm)
-                    if backend and self._detector.voiced_now:
+                    # Session accepts exactly one 20 ms microphone block per frame.
+                    edge = edges[0] if edges else None
+                    if edge and edge.kind == "start":
+                        if self._hands.running():
+                            self._hands.pause()  # only the person may resume it
+                        self._preview_words = ""
+                        self._preview_spotting = self._ready_spotter() is not None
+                        if self._preview_spotting:
+                            self._overlap.start(self._clock())
+                        if not self._overlap.checking:
+                            self._cut_reply()
+                    if self._preview_spotting:
+                        self._preview_speech(pcm, edge)
+                    if backend and self._detector.voiced_now and not edge and not self._overlap.checking:
                         # The user continued after a short hesitation. Drop any speculative reply prefix.
                         backend.interrupt_playback()
-                    for edge in edges:
-                        if edge.kind == "start":
-                            self._emit(Event("voice_cut"))
-                            if self._hands.running():
-                                self._hands.pause()  # only the person may resume it
-                        elif backend:
-                            first = backend.resume_playback()
-                            if first:
-                                self._play_audio(first)
+                    if edge and edge.kind != "start":
+                        self._preview_words = ""
+                        self._preview_spotting = False
+                        first = backend.resume_playback() if backend else None
+                        self._endpoint("")
+                        if first:
+                            self._play_audio(first)
                     if backend:
                         await backend.audio(pcm)  # includes silence and speech while the assistant talks
         except TimeoutError:
             await self.turn_off("GPT-Live preview ended. Turn it on again to continue.")
+
+    def _endpoint(self, text: str) -> None:
+        # Return to the usual deadline as soon as the user supplies the missing words.
+        longer = unfinished(text)
+        self._detector.continuation_blocks = CONTINUATION_MS // BLOCK_MS if longer else 0
+        if self.provider == "gpt-live":
+            set_wait = getattr(self._backend, "expect_continuation", None)
+            if set_wait:
+                set_wait(longer)
+
+    def _preview_speech(self, pcm, edge):
+        # This decision affects playback only. The consented WebRTC microphone keeps streaming.
+        try:
+            if edge and edge.kind == "start":
+                self._spotter.begin()
+                pcm = edge.preroll
+            text = self._spotter.accept(pcm)
+            if self._detector.speaking:
+                self._endpoint(text)
+                if not self._overlap.checking or possible_ack(text, self._detector.speech_s):
+                    return
+            else:
+                said = self._spotter.finish()
+                if not self._overlap.checking or acknowledgement(said):
+                    self._overlap.checking = False
+                    return
+        except Exception as error:
+            self._mark("live_spotter_failed", error=type(error).__name__)
+            self._preview_spotting = False
+            if not self._overlap.checking:
+                return
+        self._cut_reply()
 
     async def _open_preview(self, epoch: int) -> None:
         from .live_openai import SessionRefused
@@ -588,6 +642,11 @@ class LiveVoice:
                 await self.turn_off("GPT-Live connection ended.")
             elif event.kind == "audio" and self._backend is backend:
                 self._play_audio(event.data)
+            elif (event.kind == "heard" and self._backend is backend and self._detector.speaking
+                  and not self._preview_spotting):
+                # Remote partials can only extend listening. They never authorize or reject a command.
+                self._preview_words = (self._preview_words + event.text)[-96:]
+                self._endpoint(self._preview_words)
 
         try:
             backend = self.providers["gpt-live"]()
@@ -628,6 +687,10 @@ class LiveVoice:
 
     async def turn_off(self, reason: str = "") -> None:
         self.on = False
+        if self._preview_spotting:
+            self._spotter = None  # drop any unfinished preview audio with the session
+        self._preview_words = ""
+        self._preview_spotting = False
         connection = self._connecting if self.provider == "gpt-live" else None
         for task in (self._input, self._connecting, self._waiting):
             if task is not None and task is not asyncio.current_task():
@@ -651,6 +714,8 @@ class LiveVoice:
     def forget(self) -> None:
         """A task ended: the user's earlier words go, so a later connection is not told them, and a reply to anything
         said until now acts on no later task."""
+        self._overlap.reset()
+        self._preview_words = ""
         if self.on:
             self._emit(Event("voice_cut"))
         self._lines.clear()
@@ -696,9 +761,17 @@ class LiveVoice:
             turn.spotting = False
             self._spot(turn, None)
         self._turn = None
+        self._overlap.checking = False
         self._mark("live_speech_cancel", turn=turn.n)
         if turn.held:
             self._hands.release_soft_hold()
+
+    def _cut_reply(self) -> None:
+        self._overlap.reset()
+        self._emit(Event("voice_cut"))
+        interrupt = getattr(self._backend, "interrupt_playback", None)
+        if interrupt is not None:
+            interrupt()
 
     async def speech_start(self) -> None:
         if not self.on:
@@ -706,14 +779,17 @@ class LiveVoice:
         self._last_speech = self._speech_started = self._checked = self._clock()
         self._turns += 1
         self._turn = turn = _Turn(self._turns, task_epoch=self._task_epoch)
-        self._emit(Event("voice_cut"))
         turn.held = self._hands.soft_hold()  # first, before anything is connected or sent
-        interrupt = getattr(self._backend, "interrupt_playback", None)
-        if interrupt is not None:
-            interrupt()  # no new audio or pictures until the local command check has finished
+        spotter = self._ready_spotter()
+        if spotter is not None:
+            self._overlap.start(self._clock(), self._pending[0].n if self._pending else None)
+            turn.overlapped = self._overlap.checking
+            if self._overlap.checking and self._pending:
+                self._pending[0].playback_only = True
+        if not self._overlap.checking:
+            self._cut_reply()
         turn.started = self._speech_started
         self._take_picture(turn)
-        spotter = self._ready_spotter()
         if spotter is None and self._require_local:
             if self._spotter_factory is None:  # it failed to load: nothing goes to the cloud without it
                 await self.turn_off(NO_COMMAND_MODEL)
@@ -753,6 +829,8 @@ class LiveVoice:
     def _spot_failed(self, turn: _Turn, error: Exception) -> None:
         """The recognizer failed on this sentence: it may have been "停", so none of it goes to the cloud (a short
         command never leaves the computer) and its end keeps the task paused."""
+        if self._overlap.checking:
+            self._cut_reply()
         log.info("Local spotter failed: %s", type(error).__name__)
         self._mark("live_spotter_failed", turn=turn.n, error=type(error).__name__)
         turn.spotting = False
@@ -796,13 +874,22 @@ class LiveVoice:
             return
         if turn.withheld:
             return
-        if turn.local:
+        was_local = turn.local
+        text = ""
+        if turn.spotting:
             text = self._spot(turn, pcm16_16k)
             if text is None:  # the recognizer failed: withheld
+                if self._backend is not None and not was_local:
+                    await self._close()
+                    self._say_state()
                 return
+            self._endpoint(text)
+        if turn.local:
             turn.buffer.append(pcm16_16k)
             # Keep all samples for recognition, but padding cannot turn a local pause into a long sentence.
             turn.audio_s = speech_s if speech_s is not None else turn.audio_s + len(pcm16_16k) / 32000
+            if self._overlap.checking and not possible_ack(text, turn.audio_s):
+                self._cut_reply()
             han, words = len(_SYLLABLE.findall(text)), len(_WORD.findall(_SYLLABLE.sub(" ", text)))
             # Polite words may push a pause past the word limit. Only the final text can act on it.
             if turn.audio_s < COMMAND_MAX_S and (
@@ -833,6 +920,7 @@ class LiveVoice:
     async def speech_end(self) -> None:
         if not self.on or self._turn is None or self._turn.spoken:
             return
+        self._endpoint("")
         self._last_speech = self._clock()
         turn = self._turn
         self._mark("live_speech_end", turn=turn.n)
@@ -845,6 +933,17 @@ class LiveVoice:
             turn.spotting = False
             said = self._spot(turn, None)
             if said is not None:
+                if turn.overlapped and turn.local and acknowledgement(said):
+                    # Never submit the audio or picture, grant a tool call or resume a task.
+                    self._overlap.checking = False
+                    if turn.picture is not None:
+                        turn.picture.cancel()
+                    turn.buffer.clear()
+                    turn.spoken = turn.keep_hold = True
+                    await self._turn_done(hold_note="Task paused. Say continue or press Resume.")
+                    return
+                if self._overlap.checking:
+                    self._cut_reply()
                 turn.keep_hold = sounds_like_a_hold(said)
                 command = command_of(said) if turn.local else None
                 if command is not None:
@@ -1014,6 +1113,7 @@ class LiveVoice:
             log.info("Cloud voice close failed: %s", type(error).__name__)
 
     async def _close(self) -> None:
+        self._overlap.reset()
         backend, self._backend = self._backend, None
         if backend is not None:
             self._emit(Event("voice_cut"))
@@ -1045,6 +1145,7 @@ class LiveVoice:
 
     # --- what the model sends ---------------------------------------------------------------------------
     def _play_audio(self, data: bytes) -> None:
+        data = self._overlap.playback(data[:len(data) // 2 * 2], self._clock())
         for start in range(0, len(data) - 1, 9600):
             pcm = data[start:start + 9600]
             self._emit(Event("voice_audio", {"pcm": base64.b64encode(pcm).decode("ascii")}))
@@ -1060,7 +1161,8 @@ class LiveVoice:
         match event.kind:
             case "audio":
                 turn = self._pending[0] if self._pending else None
-                if self.on and turn is not None and turn is self._turn and turn.task_epoch == self._task_epoch:
+                if (self.on and turn is not None and turn.task_epoch == self._task_epoch
+                        and (turn is self._turn or turn.n == self._overlap.reply)):
                     self._play_audio(event.data)
             case "heard":
                 # A committed transcript cannot belong to speech still being checked locally.
@@ -1109,6 +1211,7 @@ class LiveVoice:
         name = event.name
         why = (DROPPED_NOT_SPOKEN if turn is None else "unknown call" if name not in INTENTS
                else OTHER_TASK if turn.task_epoch != self._task_epoch
+               else SPOKEN_OVER if turn.playback_only
                else ONE_CALL if turn.called
                else SPOKEN_OVER if turn is not self._turn and name not in (STOP, PAUSE) else "")
         if turn is not None:
@@ -1188,7 +1291,7 @@ class LiveVoice:
             return
         await respond(event.call_id, event.name, result)
 
-    async def _turn_done(self) -> None:
+    async def _turn_done(self, hold_note: str = HELD_NOT_CAUGHT) -> None:
         turn = self._turn
         if turn is None or not turn.spoken:
             return
@@ -1209,7 +1312,7 @@ class LiveVoice:
             if turn.keep_hold and not turn.done and self._hands.pause():  # it may have been "停", misheard; or vague
                 self._mark("live_kept_held", turn=turn.n)
                 self._emit(Event("voice_intent", {"intent": PAUSE, "text": "", "heard": " ".join(turn.heard), "done": True,
-                                                  "note": CLARIFY_HELD if turn.asked else HELD_NOT_CAUGHT}))
+                                                  "note": CLARIFY_HELD if turn.asked else hold_note}))
             else:
                 self._hands.release_soft_hold()
         self._mark("live_turn_done", turn=turn.n, intents=turn.intents)
