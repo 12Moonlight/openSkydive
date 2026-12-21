@@ -1,5 +1,6 @@
 """Offline checks for Qwen manual turns and the workspace boundary."""
 import asyncio
+import base64
 import json
 import pytest
 
@@ -252,6 +253,89 @@ class Offline(QwenLive):
     async def open(self, instructions, tools, on_event):
         self.emit = on_event
         self.ws = Sink()
+
+
+@pytest.mark.parametrize("words", ["停一下", "好的请先停一下", "okay please stop for a moment"])
+async def test_padding_does_not_send_a_local_pause_to_qwen(words):
+    from .test_live_voice import App
+    from .test_local_words import FakeSpotter
+    from openskydive_bridge.speech_detect import SpeechDetector
+
+    app = App(detector=SpeechDetector(), spotter=FakeSpotter(words))
+    q = Offline({"DASHSCOPE_REGION": "cn-beijing"})
+    app.live.providers = {"qwen": lambda: q}
+    try:
+        await app.voice_on(voice_provider="qwen")
+        await app.start()
+        quiet, voice = bytes(640), b"\x00\x20" * 320
+        # 1.5 s from first to last sound, including a 300 ms pause between words.
+        for block in [quiet] * 20 + [voice] * 30 + [quiet] * 15 + [voice] * 30 + [quiet] * 25:
+            await app.live.listen(block)
+        assert q.ws.sent == []
+        assert app.session._arbiter.holder == "voice"
+        assert len(app.of("voice_intent")) == 1
+    finally:
+        await app.session.close()
+
+
+async def test_a_polite_pause_followed_by_a_correction_is_one_utterance():
+    from .test_live_voice import App
+    from .test_local_words import FakeSpotter
+    from openskydive_bridge.speech_detect import SpeechDetector
+
+    spotter = FakeSpotter("好的请先停一下改成第二行", partial="好的请先停一下")
+    app = App(detector=SpeechDetector(), spotter=spotter)
+    q = Offline({"DASHSCOPE_REGION": "cn-beijing"})
+    app.live.providers = {"qwen": lambda: q}
+    try:
+        await app.voice_on(voice_provider="qwen")
+        await app.start()
+        quiet, voice = bytes(640), b"\x00\x20" * 320
+        prefix = [voice] * 25 + [quiet] * 24  # 480 ms, just short of an end
+        for block in prefix:
+            await app.live.listen(block)
+        assert not q.ws.sent and not app.of("voice_intent")
+        spotter.partial = spotter.final
+        for block in [voice] * 15 + [quiet] * 25:
+            await app.live.listen(block)
+        assert sum(m["type"] == "input_audio_buffer.commit" for m in q.ws.sent) == 1
+        audio = b"".join(base64.b64decode(m["audio"]) for m in q.ws.sent if "audio" in m)
+        assert audio.startswith(b"".join(prefix) + voice * 15)
+    finally:
+        await app.session.close()
+
+
+@pytest.mark.parametrize("mid_sentence", [False, True])
+async def test_qwen_batches_only_audio_already_waiting_for_the_local_command_check(mid_sentence):
+    from .test_live_voice import App
+    from .test_local_words import FakeSpotter
+
+    spotter = FakeSpotter("改成第二行", partial="改成")
+    app = App(spotter=spotter)
+    q = Offline({"DASHSCOPE_REGION": "cn-beijing"})
+    app.live.providers = {"qwen": lambda: q}
+    parts = [bytes([n]) * 640 for n in range(53)]
+    try:
+        await app.voice_on(voice_provider="qwen")
+        await app.start()
+        await app.live.speech_start()
+        for piece in parts:
+            await app.live.audio(piece)
+        assert q.ws.sent == []
+        if mid_sentence:
+            spotter.partial = spotter.final = "改成第二行再保存"
+            parts.extend([b"x" * 640, b"y" * 640])
+            await app.live.audio(parts[-2])
+            await app.live.audio(parts[-1])
+            assert base64.b64decode(q.ws.sent[-1]["audio"]) == parts[-1]
+        await app.live.speech_end()
+        assert [m["type"] for m in q.ws.sent[-2:]] == ["input_audio_buffer.commit", "response.create"]
+        chunks = [base64.b64decode(m["audio"]) for m in q.ws.sent if m["type"] == "input_audio_buffer.append"]
+        assert b"".join(chunks) == b"".join(parts)
+        assert all(len(chunk) <= 6400 for chunk in chunks)
+        assert len(chunks) == (7 if mid_sentence else 6)
+    finally:
+        await app.session.close()
 
 
 @pytest.mark.parametrize("failure", ["blocked", "disconnected"])
