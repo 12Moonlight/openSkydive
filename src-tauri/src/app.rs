@@ -199,6 +199,21 @@ fn send_command(app: AppHandle, core: tauri::State<'_, Core>, line: String) {
     // started by the overlay while that agent's request waits, and gets no agreement. It is that agent's task only
     // when the overlay's start names the waiting request's id, and the person's when it names none. A start that
     // names a request no longer waited for is neither: it is not made, and the overlay hears so.
+    if !voice_line_allowed(&line, core.store.load().private_mode) {
+        eprintln!("openSkydive: dropped a cloud voice line from the overlay's page");
+        return;
+    }
+    if line.contains("set_live_voice") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+            if value["type"] == "set_live_voice" {
+                if value["on"] == true {
+                    core.agent.duplex.request();
+                } else {
+                    core.agent.duplex.stop();
+                }
+            }
+        }
+    }
     let (line, asked) = remote::without_request(line);
     let reply = match remote::asker(&line, asked.as_deref(), &core.pending_remote, Instant::now()) {
         remote::Asker::Person => None,
@@ -232,6 +247,20 @@ fn send_command(app: AppHandle, core: tauri::State<'_, Core>, line: String) {
 fn remote_declined(core: tauri::State<'_, Core>, request: String) {
     if let Some(reply) = core.pending_remote.take(&request, Instant::now()) {
         reply.send(&remote::rejected(remote::NOT_TAKEN));
+    }
+}
+
+/// Whether a line from the overlay's page may go to the bridge as far as cloud voice goes: Private mode is the core's
+/// to tell (`private_mode`, never from the page), and cloud voice cannot be turned on while it is chosen.
+fn voice_line_allowed(line: &str, private_mode: bool) -> bool {
+    use serde_json::Value;
+    let Ok(Value::Object(command)) = serde_json::from_str::<Value>(line) else {
+        return false; // never accept multiple commands packed into one line
+    };
+    match command.get("type").and_then(Value::as_str) {
+        Some("private_mode" | "voice_pcm" | "voice_device_failed") => false,
+        Some("set_live_voice") => !private_mode || command.get("on") == Some(&Value::Bool(false)),
+        _ => true,
     }
 }
 
@@ -613,6 +642,12 @@ fn save_settings(app: AppHandle, core: tauri::State<'_, Core>, settings: Setting
     }
     let before = core.store.load();
     core.store.save(&settings).map_err(|e| e.to_string())?;
+    if before.private_mode != settings.private_mode {
+        core.agent.duplex.stop();
+        // A running task keeps its bridge until it ends: that bridge is told now, and turns cloud voice off.
+        let line = serde_json::json!({ "dir": "command", "type": "private_mode", "on": settings.private_mode });
+        core.agent.tell_if_running(&line.to_string());
+    }
     if before.restarts_bridge(&settings) {
         core.agent.restart();
     }
@@ -1500,6 +1535,13 @@ pub fn run() {
             let handle = app.handle().clone();
             let sink_handle = handle.clone();
             let sink = Arc::new(move |line: String| {
+                if line.contains("live_voice") {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                        if value["type"] == "live_voice" && value["on"] == true {
+                            sink_handle.state::<crate::voice::Voice>().stop();
+                        }
+                    }
+                }
                 if handle_key_line(&sink_handle, &line) {
                     return;
                 }
@@ -1640,6 +1682,22 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_page_cannot_say_private_mode_or_turn_cloud_voice_on_in_it() {
+        let on = r#"{"dir":"command","type":"set_live_voice","on":true}"#;
+        let off = r#"{"dir":"command","type":"set_live_voice","on":false}"#;
+        let private = r#"{"dir":"command","type":"private_mode","on":false}"#;
+        assert!(super::voice_line_allowed(on, false) && super::voice_line_allowed(off, true));
+        assert!(!super::voice_line_allowed(on, true));
+        for kind in ["voice_pcm", "voice_device_failed"] {
+            let frame = serde_json::json!({"type":kind,"dir":"command"}).to_string();
+            assert!(!super::voice_line_allowed(&frame, false));
+            assert!(!super::voice_line_allowed(&format!("{off}\n{frame}"), false));
+        }
+        assert!(!super::voice_line_allowed(private, false) && !super::voice_line_allowed("private_mode{", false));
+        assert!(super::voice_line_allowed(r#"{"type":"pause"}"#, true));
+    }
+
     use super::*;
 
     /// The highest alpha among the four corner pixels, and whether any pixel is fully drawn.

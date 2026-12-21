@@ -26,9 +26,15 @@ _REQUIRED: Mapping[str, Mapping[str, tuple]] = {
     "drive": {"task": _STRING, "text": _STRING, "mode": _STRING},
     "step": {"task": _STRING, "id": _STRING, "title": _STRING, "code": _STRING},
     "finish": {"task": _STRING, "summary": _STRING},
+    # Only the overlay sends it, on the user's click: no remote action and no tool makes this line.
+    "set_live_voice": {"on": _BOOLEAN},
+    "voice_pcm": {"pcm": _STRING},
+    "voice_device_failed": {},
+    "private_mode": {"on": _BOOLEAN},
 }
 # Fields the core may add to a request; a line that has one must have it in this shape.
 _OPTIONAL: Mapping[str, Callable[[object], bool]] = {
+    "voice_provider": lambda value: value in ("gemini", "qwen"),
     "notes": is_app_notes,
     "front_app": lambda value: isinstance(value, str),
     "ui": lambda value: isinstance(value, list) and all(isinstance(item, str) for item in value),

@@ -246,8 +246,8 @@ much the agent may do.
 | What the model gets | Your task, and the accessibility text and screenshots of the apps the agent works in, or of one app in [Private mode](#private-mode) | Live video of your screen and audio from your microphone in voice mode |
 | Before risky steps | Tries to ask before sending, deleting or paying. Dry run, Guide and *Ask before every click or keystroke* limit it further. | Asks before it sends a message or shares sensitive information |
 
-What openSkydive does not do yet: listen while it works. In Skydive's voice mode you can redirect a task by
-talking over it. That is in [Coming soon](#coming-soon).
+On macOS, the opt-in [Cloud voice](docs/live-voice.md) switch lets you interrupt a spoken reply and
+change a running task. Choose Gemini or Qwen before turning it on. Both require the matching provider credentials and two local speech models.
 
 Details for OpenAI Skydive are from OpenAI's [access guide](https://learn.chatgpt.com/docs/features/skydive),
 [Mac guide](https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac) and
@@ -278,7 +278,6 @@ Details for OpenAI Skydive are from OpenAI's [access guide](https://learn.chatgp
 
 ## Coming soon
 
-- **Duplex voice.** The agent listens while it speaks and works. You can interrupt it mid-task by talking.
 - **vLLM-Omni support.** Serve omni-modal models (speech, images and text in one model) with
   [vLLM-Omni](https://github.com/vllm-project/vllm-omni) and point openSkydive at them.
 - **Local inference.** A model that runs inside openSkydive, with no key, no network and no separate server.
@@ -581,6 +580,51 @@ in Settings → Updates → *Check for updates*.
   cannot be recognised on the Mac, voice is off and nothing is sent. On Windows it uses the webview's speech
   recognition, which may send your audio to Microsoft; type instead to keep it local. On Linux, voice works
   only where WebKitGTK has speech recognition.
+- **The Qwen brain** is off by default: only `OPENSKYDIVE_BRAIN=qwen-omni` in the bridge's launch environment turns
+  it on, and it replaces the jiuwen agent's configured model for desktop tasks. Each action of a task then sends
+  the request and what the action read back, the app's window tree as text and a screenshot of that app's window,
+  to the selected Alibaba Cloud workspace at `{workspace}.{region}.maas.aliyuncs.com` over WebSocket
+  (`qwen3.8-omni-flash-realtime`, `DASHSCOPE_API_KEY` in the Authorization header, `DASHSCOPE_WORKSPACE_ID` and
+  `DASHSCOPE_REGION` as for Cloud voice). Each screenshot rides on 0.2 s of silence, because the realtime API takes
+  pictures only with audio; no microphone audio is sent by the brain. Every action still runs through the jiuwen
+  agent's computer-use tool and asks first as any model's would. Spending stops at `OPENSKYDIVE_BRAIN_CAP_USD`
+  (0.5 dollar by default) per bridge run.
+- **Cloud voice** is off by default. Only a click on the panel's **Cloud voice** switch turns it on, never another
+  agent, a shortcut or something said, and it cannot be on in Private mode: choosing Private mode turns it off. It
+  cannot be turned on unless both local models are on your computer (below), so when you start speaking is never
+  told by loudness alone, and a short holding word (停, 等一下, wait, pause…) is acted on here and never sent, also on a
+  slow connection or when the local recognizer fails. Other short commands (继续, 取消, continue, cancel) go to the
+  model like any sentence, with the hands held. While it is on, the panel and the pill say so in orange with what it
+  has cost. Closing the overlay turns it off. On macOS this uses microphone permission. Local dictation stops
+  during Cloud voice. An AVAudioEngine with voice processing enabled records and plays replies together.
+  Speech detected locally cuts off playback and holds the task. This voice stream sends no desktop pictures.
+  A desktop task still uses its own configured model and sharing rules.
+  - *Where:* Qwen sends speech to the selected Alibaba Cloud workspace at
+    `{workspace}.{region}.maas.aliyuncs.com` over WebSocket with `DASHSCOPE_API_KEY` in the Authorization header.
+    Set `DASHSCOPE_WORKSPACE_ID` and `DASHSCOPE_REGION` (`cn-beijing` or `ap-southeast-1`) in the launch environment.
+    The model is `qwen3.8-omni-flash-realtime`. DashScope transcribes speech and receives tool results.
+    Qwen receives the task state (idle or running) with each reply request. Prior session summaries and status notes stay local for Qwen. [Limits and pricing](docs/qwen-omni-live.md).
+  - *Where:* By default, Google's Gemini Live API, over one WebSocket to `generativelanguage.googleapis.com`, with your
+    `GEMINI_API_KEY` in the request header only. It is billed to that key. Only `gemini-4-live`, whose prices the
+    bridge knows, is used.
+  - *What:* your voice as 16 kHz mono audio for each sentence that is not a holding word: from 300 ms before your
+    Mac hears you start (so the first syllable is whole) to about 500 ms after you stop (the quiet that ends the
+    sentence), and nothing between sentences. Short status lines (a task is running, paused) and the answers to the model's own calls.
+    When a connection opens again, the task's state and the text of what you said earlier while it was on (made on
+    your Mac; the server keeps no session; forgotten when the task ends or Cloud voice goes off). Holding words
+    ("停一下", "暂停", "wait") are recognised on your Mac and are not sent; "继续" and "cancel" are sent. When you start
+    speaking is told on your Mac by the Silero VAD model (`silero_vad.onnx`), and short commands by a local speech
+    model, both read from `~/.cache/openskydive/voice/` (or `OPENSKYDIVE_VAD_MODEL`, `OPENSKYDIVE_VOICE_MODEL`); the
+    bridge does not download them.
+  - *When:* the microphone stays on while Cloud voice is enabled, including during replies. Audio leaves
+    the computer only for detected speech after local command checks. The
+    connection closes after 60 seconds with nothing said and opens again when you next speak.
+  - *Cost cap:* $5.00 in any rolling hour. The bridge checks before sending more and turns off at the limit.
+    Billing arrives after each reply, so the final reply can exceed the remaining budget. A reply whose
+    cost the server does not report is counted as $0.05, several times what one costs. What it spent is kept on
+    your computer, amounts and times only, in `live-voice-spend.jsonl` in openSkydive's application data
+    (`~/Library/Application Support/dev.thinkflowlab.openskydive/` on macOS), so a restart does not reset it.
+  - Run logs record that a sentence was heard and what was done, with text lengths, never your words.
 
 ## Check your setup
 
