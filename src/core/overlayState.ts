@@ -678,6 +678,11 @@ function closeStaleConfirm(before: ConfirmRequest | null, state: OverlayState): 
   return { ...state, confirm: null, view };
 }
 
+/** A new bridge says "off" without a reason: why voice ended before it stays readable. */
+function voiceNote(before: LiveVoice, event: Extract<AgentEvent, { type: "live_voice" }>): string {
+  return event.on || before.on || event.reason ? event.reason : before.note;
+}
+
 function reduceLiveVoice(state: OverlayState, event: Extract<AgentEvent, { type: "live_voice" }>): OverlayState {
   // What the bridge says, even in Private mode: a line that says on while Private is chosen must show it is on.
   const { on } = event;
@@ -687,7 +692,7 @@ function reduceLiveVoice(state: OverlayState, event: Extract<AgentEvent, { type:
   const provider = event.voice_provider ?? opening ?? (on && state.liveVoice.on ? state.liveVoice.provider : undefined);
   const liveVoice = {
     ...(provider ? { provider } : {}), on, listening: on && state.liveVoice.listening,
-    connected: on && event.connected, spentUsd: event.spent_usd, note: event.reason,
+    connected: on && event.connected, spentUsd: event.spent_usd, note: voiceNote(state.liveVoice, event),
   };
   return { ...state, micOn: on ? false : state.micOn, liveVoice, voiceNext: on ? state.voiceNext : null };
 }
