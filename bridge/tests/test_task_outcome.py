@@ -53,6 +53,31 @@ async def test_latest_state_and_read_only():
     assert (await replay(ADD, CALC + "4 text 11", mode="dry"))[0] == "done"
 
 
+async def test_named_form_goals_need_evidence_for_each_requested_change():
+    edit = "把备注栏改成“巴黎 Test-09”"
+    old = FORM + "8 text field (text-input) 备注, Value: 旧备注123, Actions: AXConfirm"
+    assert (await replay(edit, old))[0] == "failed"
+    assert (await replay(edit, old.replace("旧备注123", "巴黎 Test-09")))[0] == "done"
+    assert (await replay("将备注改为“新值”", FORM + "1 text Menu"))[0] == "failed"
+    both = "勾选加急，并将配送方式改成快递。"
+    assert (await replay(both, FORM + "9 [x] checkbox 加急"))[0] == "failed"
+    assert (await replay(both, FORM + ROW.replace("[ ]", "[x]")))[0] == "done"
+
+
+async def test_full_reread_cannot_reuse_a_disappeared_target():
+    checked = FORM + ROW.replace("[ ]", "[x]")
+    assert (await replay(CHECK, checked, FORM + "1 text Menu"))[0] == "failed"
+    assert (await replay(CHECK, checked, "Tree: delta\n1 text unrelated"))[0] == "done"
+
+
+async def test_unrelated_windows_and_non_form_requests():
+    assert (await replay("取消选择所有文件", FORM + "1 text Menu"))[0] == "done"
+    assert (await replay("把文件名从“备注.txt”改为“周报.txt”", FORM + "1 text Menu"))[0] == "done"
+    assert (await replay(ADD, CALC + "4 text 37+48\n6 text 85", FORM + "1 text Menu"))[0] == "done"
+    checked = FORM + ROW.replace("[ ]", "[x]")
+    assert (await replay(CHECK, checked, CALC + "4 text 42"))[0] == "done"
+
+
 async def test_edit_does_not_authorize_saving():
     code = "save_button = app.element(12)\nsave_button.click()"
     _, denied = await replay("把备注替换为巴黎", FORM + "12 button 保存", code=code)
@@ -76,9 +101,86 @@ async def test_edit_observed_value_and_save_boundary():
     assert (await replay("修改城市并保存", form, code=code))[1] == [None]
 
 
+@pytest.mark.parametrize("text,code", [
+    ("把备注改成“巴黎”，不要保存。", "app.element(12).click()"),
+    ("修改备注，不要点保存", "app.element('保存').perform_action('AXPress')"),
+    ("把备注栏改为“保存”", "app.press_key('cmd+s')"),
+    ("修改备注，不要保存", "app.press_key(key='cmd+s')"),
+    ("修改备注并保存，但不提交", "app.element(13).click()"),
+    ("填写编号", "button = app.element(14)\nbutton.click()"),
+    ("Edit the note, don't save", "app.press_key('cmd+shift+s')"),
+    ("Edit the note", "app.element('Submit').click()"),
+    ("保存修改，但不要覆盖", "app.element('覆盖').click()"),
+    ("填写备注，不要发送", "app.element('发送').click()"),
+    ("修改备注，不要提交或发送", "app.element(14).perform_action('AXPress')"),
+    ("只填写，不要保存、提交或发送", "app.element(14).click()"),
+    ("Edit only, do not save or submit", "app.element('Submit').click()"),
+    ("勾选加急", "app.element(12).click()"),
+    ("将配送方式切换到快递", "app.element(13).click()"),
+    ("修改备注并保存，不要提交", "app.element('保存并提交').click()"),
+    ("Edit and save", "app.element('Save and submit').click()"),
+])
+def test_edits_do_not_imply_other_actions(text, code):
+    from openskydive_bridge.task_outcome import TaskOutcome
+
+    check = TaskOutcome(text)
+    check.saw(FORM + "12 button 保存 | 13 button 提交 | 14 button 发送")
+    assert check.refusal(code, "")
+    assert check.failure()
+    assert not check.refusal("app.element(12).read()", "")
+
+
+def test_only_the_requested_form_action_is_allowed():
+    from openskydive_bridge.task_outcome import TaskOutcome
+
+    check = TaskOutcome("修改备注并点击保存，不要提交")
+    assert not check.refusal("app.element('保存').click()", "button 保存")
+    assert check.refusal("app.element('提交').click()", "button 提交")
+
+
+@pytest.mark.parametrize("label", ["覆盖", "替换", "Replace"])
+async def test_overwrite_button_needs_a_clear_confirmation(label):
+    async def script(emit, authorize):
+        emit("tool_result", {"name": "computer_use", "result": FORM + "12 button " + label})
+        await authorize("完成编辑", "app.element(12).click()")
+        return "结束"
+
+    overlay = Overlay(Scripted(script), confirm=False)
+    try:
+        await overlay.send("start", task="t", text="修改备注并保存", mode="act")
+        await overlay.until("confirm")
+        card = overlay.of("confirm")[0]
+        assert "覆盖" in card.fields["question"]
+        await overlay.send("answer", task="t", id=card.fields["id"], allow=False)
+    finally:
+        await overlay.session.close()
+
+
 async def test_mac_checkbox_recovery_goes_through_authorization():
     _, blocked = await replay(CHECK, FORM + ROW, code="app.element(9).click()")
     assert "AXPress" in blocked[0]
+
+
+@pytest.mark.parametrize("text", ["取消勾选“加急”", "取消勾选 加急", "取消选中加急", "请取消勾选加急"])
+async def test_uncheck_a_named_box(text):
+    assert (await replay(text, FORM + ROW))[0] == "done"
+    assert (await replay(text, FORM + ROW.replace("[ ]", "[x]")))[0] == "failed"
+
+
+@pytest.mark.parametrize("selector", ["9", "'加急'"])
+def test_do_not_toggle_a_checkbox_already_at_its_target(selector):
+    from openskydive_bridge.task_outcome import TaskOutcome
+
+    check = TaskOutcome("勾选加急")
+    check.saw(FORM + ROW)
+    target = f"app.element({selector})"
+    press = target + ".perform_action('AXPress')"
+    assert "AXPress" in check.refusal(target + ".click()", "")
+    assert not check.refusal(press, "")
+    check.saw(FORM + ROW.replace("[ ]", "[x]"))
+    assert "already" in check.refusal(press, "")
+    assert not check.refusal("app.element(10).perform_action('AXPress')", "")
+    assert not check.refusal(target + ".read()", "")
 
 
 async def test_settled_read_checks_the_shared_app_only():
@@ -105,12 +207,21 @@ async def test_settled_read_checks_the_shared_app_only():
     await agent._verify_outcome()
     assert len(calls) == 1 and not task.failure()
 
+    async def empty(name, inputs):
+        return SimpleNamespace(data={"content": "Window gone"})
+
+    agent._toolkit.call = empty
+    await agent._verify_outcome()
+    assert task.failure()
+
     async def deny(code):
         return "Not shared"
 
+    task.saw(FORM + ROW.replace("[ ]", "[x]"))
+    assert not task.failure()
     agent._authorize.may_look = deny
     await agent._verify_outcome()
-    assert len(calls) == 1
+    assert len(calls) == 1 and task.failure()
 
 
 async def test_literal_field_before_save():
